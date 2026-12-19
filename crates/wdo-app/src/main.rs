@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod settings;
+mod update;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -34,6 +36,12 @@ struct Cli {
 enum Cmd {
     /// Ask the running organizer to exit.
     Quit,
+    /// Ask the running organizer to re-read icon positions now.
+    Sync {
+        /// Treat as a mouse release at x,y (as after dragging icons there).
+        #[arg(long, value_delimiter = ',')]
+        at: Option<Vec<i32>>,
+    },
     /// Read-only diagnostics.
     Diag {
         #[command(subcommand)]
@@ -56,6 +64,8 @@ enum Diag {
         /// Display name of the icon to nudge.
         name: String,
     },
+    /// Move one desktop icon (by display name) to x,y — simulates an Explorer drag/drop for tests.
+    MoveIcon { name: String, x: i32, y: i32 },
     /// Turn Explorer's desktop "Auto arrange icons" + "Align icons to grid" on or off.
     AutoArrange {
         #[arg(value_parser = ["on", "off"])]
@@ -78,7 +88,12 @@ enum Diag {
 
 fn main() -> Result<()> {
     // Must run first: handles Velopack install/update/uninstall hooks and exits early for them.
-    velopack::VelopackApp::build().run();
+    velopack::VelopackApp::build()
+        .on_before_uninstall_fast_callback(|_| {
+            // Don't leave a Run entry pointing at a deleted program. User data in %APPDATA% is kept.
+            let _ = wdo_platform::autostart::disable();
+        })
+        .run();
     // Release builds use the GUI subsystem (no console window); re-attach to the parent's console
     // so CLI subcommands can still print.
     if std::env::args().len() > 1 {
@@ -94,6 +109,19 @@ fn main() -> Result<()> {
     dpi::enable_per_monitor_v2();
     match cli.cmd {
         Some(Cmd::Quit) => app::quit(),
+        Some(Cmd::Sync { at }) => app::request_sync(at.map(|v| (v[0], v[1]))),
+        Some(Cmd::Diag { what: Diag::MoveIcon { name, x, y } }) => {
+            let _com = ComApartment::sta()?;
+            let view = DesktopView::open()?;
+            let icon = view
+                .icons()?
+                .into_iter()
+                .find(|i| i.display_name.eq_ignore_ascii_case(&name))
+                .context("icon not found")?;
+            println!("{} {:?} -> ({x},{y})", icon.display_name, icon.pos);
+            view.set_positions(&[(&icon, wdo_core::Point::new(x, y))])?;
+            Ok(())
+        }
         Some(Cmd::Diag { what: Diag::Monitors { json } }) => diag_monitors(json),
         Some(Cmd::Diag { what: Diag::Icons }) => diag_icons(),
         Some(Cmd::Diag { what: Diag::NudgeTest { name } }) => diag_nudge(&name),

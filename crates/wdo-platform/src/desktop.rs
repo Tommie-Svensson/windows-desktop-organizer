@@ -103,6 +103,11 @@ impl DesktopView {
         }
     }
 
+    /// Number of items in the desktop view (cheap; used to detect added/removed files).
+    pub fn item_count(&self) -> crate::Result<i32> {
+        unsafe { self.view.ItemCount(SVGIO_ALLVIEW) }
+    }
+
     /// Explorer's icon cell size (spacing between icon origins).
     pub fn spacing(&self) -> crate::Result<Point> {
         let mut pt = POINT::default();

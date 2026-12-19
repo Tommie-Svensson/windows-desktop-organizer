@@ -5,12 +5,15 @@
 
 #![cfg(windows)]
 
+pub mod autostart;
 pub mod com;
 pub mod desktop;
 pub mod dpi;
 pub mod host;
 pub mod monitors;
+pub mod mousehook;
 pub mod panel;
+pub mod reg;
 pub mod render;
 pub mod tray;
 

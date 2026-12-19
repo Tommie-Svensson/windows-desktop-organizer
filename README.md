@@ -2,7 +2,14 @@
 
 Organise Windows 11 desktop icons into groups, with a **separate layout remembered for every monitor combination**. Unplug the laptop, connect the TV or start a Moonlight session, and the right layout comes back when that set of monitors returns.
 
-> Status: **early development (0.1.0-dev)**. Not usable yet. See [docs/roadmap.md](docs/roadmap.md).
+> Status: **0.1 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
+
+## What works now
+- Colourful group panels drawn *behind* the real desktop icons (Windows 11 24H2+ desktop host).
+- Drag icons into a group, between groups, out of a group, or re-order inside a group — Explorer does the drag, the organizer re-flows the groups. New desktop files land in the default group.
+- Drag a group by its title bar to move it; positions are saved per monitor setup with automatic backups.
+- Tray icon: re-arrange icons, open data folder, start with Windows, check for updates / install update, about, quit.
+- Per-user install with automatic updates from GitHub Releases.
 
 ## Planned features (first release)
 - Groups that hold the real desktop icons. Drag icons in from the desktop.
@@ -16,11 +23,15 @@ Later: an optional MCP server and in-app AI assistant for layout changes (OpenAI
 ## Install / update
 Download `WindowsDesktopOrganizer-win-Setup.exe` from the latest release and run it. Installation is per-user in `%LocalAppData%\WindowsDesktopOrganizer` and needs no admin rights. Running a newer installer, or using the in-app updater, replaces the program. Your groups, layouts and backups live in `%APPDATA%\WindowsDesktopOrganizer` and are kept across updates and reinstalls. Builds are unsigned, so SmartScreen shows "unknown publisher".
 
-## Diagnostics
+## Command line
 ```
-WindowsDesktopOrganizer diag monitors   # stable monitor keys + topology fingerprint
-WindowsDesktopOrganizer diag icons      # desktop icons and their positions
+WindowsDesktopOrganizer                  # run the organizer (normally started by Windows / the Start menu)
+WindowsDesktopOrganizer quit             # ask the running organizer to exit
+WindowsDesktopOrganizer sync [--at x,y]  # make the running organizer re-read icon positions
+WindowsDesktopOrganizer diag monitors    # stable monitor keys + topology fingerprint
+WindowsDesktopOrganizer diag icons       # desktop icons and their positions
 ```
+Logs: `%APPDATA%\WindowsDesktopOrganizer\logs\`.
 
 ## Building
 Requires Rust stable (MSVC toolchain) on Windows 10/11.

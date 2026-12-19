@@ -6,14 +6,14 @@
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LoadImageW, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON, SM_CYSMICON,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_USER,
+    LR_DEFAULTCOLOR, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON,
+    SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_USER,
 };
 use windows_core::{HSTRING, PCWSTR};
 
@@ -23,8 +23,23 @@ const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
 const TRAY_UID: u32 = 1;
 
-/// A menu entry: `Some((id, label, enabled))`, `None` = separator.
-pub type MenuItem<'a> = Option<(u32, &'a str, bool)>;
+/// A popup menu entry.
+pub enum MenuItem<'a> {
+    Item { id: u32, label: &'a str, enabled: bool, checked: bool },
+    Separator,
+}
+
+impl<'a> MenuItem<'a> {
+    pub fn item(id: u32, label: &'a str) -> Self {
+        MenuItem::Item { id, label, enabled: true, checked: false }
+    }
+    pub fn disabled(label: &'a str) -> Self {
+        MenuItem::Item { id: 0, label, enabled: false, checked: false }
+    }
+    pub fn check(id: u32, label: &'a str, checked: bool) -> Self {
+        MenuItem::Item { id, label, enabled: true, checked }
+    }
+}
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -92,6 +107,18 @@ impl TrayIcon {
         }
     }
 
+    /// Show a balloon / toast-style notification from the tray icon.
+    pub fn notify(&self, title: &str, text: &str) {
+        let mut nid = self.data();
+        nid.uFlags = NIF_INFO;
+        copy_wide(&mut nid.szInfoTitle, title);
+        copy_wide(&mut nid.szInfo, text);
+        nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn remove(&self) {
         let nid = self.data();
         unsafe {
@@ -121,78 +148,22 @@ impl TrayIcon {
 }
 
 mod registry {
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW,
-        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    };
-    use windows_core::{HSTRING, PCWSTR, PWSTR, w};
-
-    struct Key(HKEY);
-    impl Drop for Key {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = RegCloseKey(self.0);
-            }
-        }
-    }
-
-    fn open(parent: HKEY, path: &HSTRING, access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Option<Key> {
-        let mut h = HKEY::default();
-        let r = unsafe { RegOpenKeyExW(parent, PCWSTR(path.as_ptr()), None, access, &mut h) };
-        (r == ERROR_SUCCESS).then_some(Key(h))
-    }
-
-    fn query(key: &Key, name: PCWSTR) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
-        let mut ty = REG_VALUE_TYPE::default();
-        let mut len = 0u32;
-        unsafe {
-            if RegQueryValueExW(key.0, name, None, Some(&mut ty), None, Some(&mut len)) != ERROR_SUCCESS {
-                return None;
-            }
-            let mut buf = vec![0u8; len as usize];
-            if RegQueryValueExW(key.0, name, None, Some(&mut ty), Some(buf.as_mut_ptr()), Some(&mut len))
-                != ERROR_SUCCESS
-            {
-                return None;
-            }
-            buf.truncate(len as usize);
-            Some((ty, buf))
-        }
-    }
-
-    fn utf16_string(bytes: &[u8]) -> String {
-        let w: Vec<u16> =
-            bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|&c| c != 0).collect();
-        String::from_utf16_lossy(&w)
-    }
+    use crate::reg::{Key, READ, READ_WRITE};
 
     pub fn promote_if_unset(exe: &str) -> windows_core::Result<bool> {
-        let root_path = HSTRING::from(r"Control Panel\NotifyIconSettings");
-        let Some(root) = open(HKEY_CURRENT_USER, &root_path, KEY_READ) else { return Ok(false) };
-        let mut i = 0u32;
-        loop {
-            let mut name = [0u16; 64];
-            let mut len = name.len() as u32;
-            let r =
-                unsafe { RegEnumKeyExW(root.0, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None) };
-            if r != ERROR_SUCCESS {
-                return Ok(false); // ERROR_NO_MORE_ITEMS: Explorer has not created our entry yet
-            }
-            i += 1;
-            let sub = HSTRING::from_wide(&name[..len as usize]);
-            let Some(k) = open(root.0, &sub, KEY_READ | KEY_SET_VALUE) else { continue };
-            let Some((_, path)) = query(&k, w!("ExecutablePath")) else { continue };
-            if !utf16_string(&path).eq_ignore_ascii_case(exe) {
+        let Some(root) = Key::open_hkcu(r"Control Panel\NotifyIconSettings", READ) else { return Ok(false) };
+        for name in root.subkeys() {
+            let Some(k) = root.subkey(&name, READ_WRITE) else { continue };
+            if !k.get_string("ExecutablePath").is_some_and(|p| p.eq_ignore_ascii_case(exe)) {
                 continue;
             }
-            if query(&k, w!("IsPromoted")).is_some() {
+            if k.exists("IsPromoted") {
                 return Ok(false); // user (or we) already decided
             }
-            let one = 1u32.to_le_bytes();
-            let r = unsafe { RegSetValueExW(k.0, w!("IsPromoted"), None, REG_DWORD, Some(&one)) };
-            return Ok(r == ERROR_SUCCESS);
+            k.set_dword("IsPromoted", 1)?;
+            return Ok(true);
         }
+        Ok(false) // Explorer has not created our entry yet
     }
 }
 
@@ -223,11 +194,17 @@ pub fn show_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 
         let Ok(menu) = CreatePopupMenu() else { return 0 };
         for item in items {
             let _ = match item {
-                Some((id, label, enabled)) => {
-                    let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+                MenuItem::Item { id, label, enabled, checked } => {
+                    let mut flags = MF_STRING;
+                    if !*enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    if *checked {
+                        flags |= MF_CHECKED;
+                    }
                     AppendMenuW(menu, flags, *id as usize, &HSTRING::from(*label))
                 }
-                None => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+                MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             };
         }
         let pt = at.unwrap_or_else(|| {

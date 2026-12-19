@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod model;
 pub mod monitor;
 pub mod store;
+pub mod sync;
 
 pub use geometry::{Point, Rect, Size};
 pub use model::{Document, Group, GroupId, GroupKind, GroupPlacement, ItemRef, TopologyLayout};

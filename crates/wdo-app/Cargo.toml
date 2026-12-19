@@ -23,6 +23,7 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 directories.workspace = true
 velopack.workspace = true
+serde.workspace = true
 windows.workspace = true
 
 [build-dependencies]

@@ -1,39 +1,63 @@
 //! The resident desktop organizer: draws group panels, positions icons, reacts to drags,
 //! Explorer restarts and display changes.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, KillTimer,
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetMessageW,
+    KillTimer, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use wdo_core::engine::{self, Metrics};
 use wdo_core::store::{Retention, Store};
-use wdo_core::{Document, GroupId, GroupKind, Size, Topology};
+use wdo_core::sync::{self as isync, IconObs, PanelArea};
+use wdo_core::{Document, GroupId, GroupKind, Point, Size, Topology};
 use wdo_platform::com::ComApartment;
 use wdo_platform::desktop::DesktopView;
-use wdo_platform::host::{DesktopWindows, find_desktop_windows};
+use wdo_platform::host::{DesktopWindows, class_name, find_desktop_windows};
 use wdo_platform::monitors;
 use wdo_platform::panel::{Panel, PanelStyle, WM_APP_TITLE_DROPPED, WM_APP_TITLE_MOVED, set_main_window};
 use wdo_platform::render::{GraphicsDevice, Rgba};
-use wdo_platform::tray::{self, TrayIcon, WM_APP_TRAY};
+use wdo_platform::tray::{self, MenuItem, TrayIcon, WM_APP_TRAY};
+use wdo_platform::{autostart, mousehook};
+
+use crate::settings::Settings;
+use crate::update::{self, UpdateState, WM_APP_UPDATE};
 
 const MAIN_CLASS: PCWSTR = w!("WDO.Main");
 const TIMER_DISPLAY: usize = 1;
 const TIMER_EXPLORER: usize = 2;
 const TIMER_TRAY_PROMOTE: usize = 3;
+const TIMER_SYNC: usize = 4;
+const TIMER_POLL: usize = 5;
+const TIMER_UPDATE: usize = 6;
+const TIMER_TITLE_DROPPED: usize = 7;
+const TIMER_UPDATE_RESULT: usize = 8;
+/// Retry delay when a message arrives while the app is busy (COM calls into Explorer pump messages).
+const RETRY_MS: u32 = 150;
 const CMD_ABOUT: u32 = 1001;
 const CMD_QUIT: u32 = 1002;
+const CMD_AUTOSTART: u32 = 1003;
+const CMD_UPDATE_CHECK: u32 = 1004;
+const CMD_UPDATE_APPLY: u32 = 1005;
+const CMD_REARRANGE: u32 = 1006;
+const CMD_OPEN_DATA: u32 = 1007;
+/// Delay after a mouse release on the desktop before reading icon positions (Explorer finishes the drop).
+const SYNC_DELAY_MS: u32 = 400;
+const POLL_MS: u32 = 2000;
+const UPDATE_FIRST_MS: u32 = 30_000;
+const UPDATE_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
+/// External request (CLI `sync`) to re-read icon positions.
+const WM_APP_SYNC_REQUEST: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 40;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn data_dir() -> PathBuf {
@@ -51,15 +75,32 @@ struct App {
     doc: Document,
     topo: Topology,
     host: Option<DesktopWindows>,
-    /// title HWND -> (group, panel)
-    panels: HashMap<isize, (GroupId, Panel)>,
-    msg_taskbar_created: u32,
+    /// title HWND -> (group, panel, collapsed)
+    panels: HashMap<isize, (GroupId, Panel, bool)>,
     gfx: Rc<GraphicsDevice>,
     tray: Option<TrayIcon>,
+    main: HWND,
+    settings: Settings,
+    updates: update::Shared,
+    /// Cached desktop folder view (re-opened after errors / Explorer restarts).
+    view: Option<DesktopView>,
+    /// Item names (lower-case) and positions at the last sync; `None` before the first sync.
+    known: Option<HashSet<String>>,
+    last_pos: HashMap<String, Point>,
+    last_count: i32,
+    /// A display change is being debounced: don't interpret icon moves meanwhile.
+    display_pending: bool,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    // Inputs that may arrive while `APP` is borrowed (re-entrancy); consumed by the next handler run.
+    static PENDING_DROP: Cell<Option<Point>> = const { Cell::new(None) };
+    static PENDING_TITLES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static PENDING_UPDATE_USER: Cell<bool> = const { Cell::new(false) };
+    static TRAY_READD: Cell<bool> = const { Cell::new(false) };
+    /// Registered "TaskbarCreated" message id (must be readable while `APP` is borrowed).
+    static MSG_TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
 fn lighten(c: Rgba, t: f32) -> Rgba {
@@ -101,21 +142,126 @@ impl App {
             };
             match Panel::create(&self.gfx, &host, rect, &style) {
                 Ok(p) => {
-                    self.panels.insert(p.title.0 as isize, (g.id, p));
+                    self.panels.insert(p.title.0 as isize, (g.id, p, rg.collapsed));
                 }
                 Err(e) => tracing::error!(group = %g.title, error = %e, "creating panel failed"),
             }
         }
-        let ids: Vec<GroupId> = self.panels.values().map(|(id, _)| *id).collect();
+        self.view = None;
+        self.display_pending = false;
+        let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
         if let Err(e) = self.arrange_icons(&ids) {
             tracing::error!(error = %e, "arranging icons failed");
+        }
+        // Establish the baseline for change detection (nothing counts as "new" yet).
+        self.known = None;
+        if let Err(e) = self.sync_icons() {
+            tracing::warn!(error = %e, "initial icon sync failed");
+        }
+        Ok(())
+    }
+
+    fn view(&mut self) -> Result<&DesktopView> {
+        if self.view.is_none() {
+            self.view = Some(DesktopView::open().context("opening desktop view")?);
+        }
+        Ok(self.view.as_ref().expect("just set"))
+    }
+
+    fn panel_areas(&self) -> Vec<PanelArea> {
+        self.panels
+            .values()
+            .map(|(gid, p, collapsed)| PanelArea {
+                id: *gid,
+                rect: p.rect(),
+                accepts_icons: self.doc.group(*gid).is_some_and(|g| g.kind == GroupKind::Icons),
+                collapsed: *collapsed,
+            })
+            .collect()
+    }
+
+    /// Read icon positions and reconcile group membership (drag in/out/reorder, new items).
+    fn sync_icons(&mut self) -> Result<()> {
+        if self.display_pending {
+            return Ok(());
+        }
+        let r = self.sync_icons_inner();
+        if r.is_err() {
+            self.view = None; // stale proxy after an Explorer restart, etc.
+        }
+        r
+    }
+
+    fn sync_icons_inner(&mut self) -> Result<()> {
+        let drop = PENDING_DROP.with(Cell::take);
+        let icons = self.view()?.icons()?;
+        let obs: Vec<IconObs> = icons.iter().map(|i| IconObs { name: i.parsing_name.clone(), pos: i.pos }).collect();
+        let areas = self.panel_areas();
+        let outcome = isync::sync(&mut self.doc, &areas, &obs, self.known.as_ref(), &self.last_pos, drop, &metrics());
+        for e in &outcome.events {
+            tracing::info!("{e}");
+        }
+        if !outcome.bounce.is_empty() {
+            let moves: Vec<_> = outcome
+                .bounce
+                .iter()
+                .filter_map(|(n, p)| icons.iter().find(|i| i.parsing_name.eq_ignore_ascii_case(n)).map(|i| (i, *p)))
+                .collect();
+            self.view()?.set_positions(&moves)?;
+        }
+        if outcome.membership_changed() {
+            self.save("change")?;
+        }
+        if !outcome.changed.is_empty() {
+            let ids: Vec<GroupId> = outcome.changed.iter().copied().collect();
+            self.arrange_icons(&ids)?;
+        }
+        // Baseline for the next sync (positions after our own moves).
+        let icons = self.view()?.icons()?;
+        self.last_count = icons.len() as i32;
+        self.known = Some(icons.iter().map(|i| i.parsing_name.to_lowercase()).collect());
+        self.last_pos = icons.iter().map(|i| (i.parsing_name.to_lowercase(), i.pos)).collect();
+        Ok(())
+    }
+
+    /// Cheap periodic check: desktop item count changed (file added/removed) → sync.
+    fn poll(&mut self) -> Result<()> {
+        if self.display_pending {
+            return Ok(());
+        }
+        let count = match self.view().and_then(|v| Ok(v.item_count()?)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.view = None;
+                return Err(e);
+            }
+        };
+        if count != self.last_count {
+            tracing::info!(from = self.last_count, to = count, "desktop items changed");
+            self.sync_icons()?;
         }
         Ok(())
     }
 
     /// Position the member icons of `groups` inside their panels.
-    fn arrange_icons(&self, groups: &[GroupId]) -> Result<()> {
-        let view = DesktopView::open().context("opening desktop view")?;
+    fn arrange_icons(&mut self, groups: &[GroupId]) -> Result<()> {
+        let r = self.arrange_icons_inner(groups);
+        if r.is_err() {
+            self.view = None;
+        }
+        r
+    }
+
+    fn arrange_icons_inner(&mut self, groups: &[GroupId]) -> Result<()> {
+        let m = metrics();
+        let targets: Vec<(GroupId, wdo_core::Rect)> = self
+            .panels
+            .values()
+            .filter(|(gid, _, collapsed)| groups.contains(gid) && !collapsed)
+            .map(|(gid, p, _)| (*gid, p.rect()))
+            .collect();
+        let doc = self.doc.clone();
+        let view = self.view()?;
         if view.auto_arrange()? || view.snap_to_grid()? {
             tracing::info!("turning off desktop auto-arrange / align-to-grid");
             view.set_auto_arrange(false)?;
@@ -123,19 +269,15 @@ impl App {
         let icons = view.icons()?;
         let by_name: HashMap<String, &wdo_platform::desktop::DesktopIcon> =
             icons.iter().map(|i| (i.parsing_name.to_lowercase(), i)).collect();
-        let m = metrics();
         let mut moves = Vec::new();
-        for (gid, panel) in self.panels.values() {
-            if !groups.contains(gid) {
-                continue;
-            }
-            let Some(g) = self.doc.group(*gid) else { continue };
+        for (gid, rect) in targets {
+            let Some(g) = doc.group(gid) else { continue };
             if g.kind != GroupKind::Icons {
                 continue;
             }
             let present: Vec<_> = g.items.iter().filter_map(|it| by_name.get(&it.0.to_lowercase()).copied()).collect();
-            let slots = engine::icon_slots(panel.rect(), present.len(), &m);
-            moves.extend(present.into_iter().zip(slots));
+            let slots = engine::icon_slots(rect, present.len(), &m);
+            moves.extend(present.into_iter().zip(slots).filter(|(i, s)| i.pos != *s));
         }
         tracing::info!(count = moves.len(), "positioning icons");
         view.set_positions(&moves)?;
@@ -143,17 +285,119 @@ impl App {
     }
 
     fn on_title_moved(&self, title: HWND) {
-        if let Some((_, p)) = self.panels.get(&(title.0 as isize)) {
+        if let Some((_, p, _)) = self.panels.get(&(title.0 as isize)) {
             p.follow_title();
         }
     }
 
     fn on_title_dropped(&mut self, title: HWND) -> Result<()> {
-        let Some((gid, p)) = self.panels.get(&(title.0 as isize)) else { return Ok(()) };
-        let (gid, rect) = (*gid, p.rect());
-        engine::capture_group(&mut self.doc, &self.topo, gid, rect, false);
+        let Some((gid, p, collapsed)) = self.panels.get(&(title.0 as isize)) else { return Ok(()) };
+        let (gid, rect, collapsed) = (*gid, p.rect(), *collapsed);
+        engine::capture_group(&mut self.doc, &self.topo, gid, rect, collapsed);
         self.save("change")?;
-        self.arrange_icons(&[gid])
+        self.arrange_icons(&[gid])?;
+        self.sync_icons()
+    }
+
+    fn tray_menu(&mut self, anchor: POINT) {
+        let header = format!("Windows Desktop Organizer {VERSION}");
+        let ready = self.updates.lock().unwrap().ready_version().map(str::to_string);
+        let install_label = ready.as_ref().map(|v| format!("Install update {v} and restart"));
+        let installed = autostart::is_installed_build();
+        let mut items = vec![MenuItem::disabled(&header), MenuItem::Separator];
+        if let Some(l) = &install_label {
+            items.push(MenuItem::item(CMD_UPDATE_APPLY, l));
+            items.push(MenuItem::Separator);
+        }
+        items.push(MenuItem::item(CMD_REARRANGE, "Re-arrange icons"));
+        items.push(MenuItem::item(CMD_OPEN_DATA, "Open data folder"));
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::check(CMD_AUTOSTART, "Start with Windows", autostart::is_enabled()));
+        if installed {
+            items.push(MenuItem::item(CMD_UPDATE_CHECK, "Check for updates"));
+        }
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::item(CMD_ABOUT, "About…"));
+        items.push(MenuItem::item(CMD_QUIT, "Quit"));
+        let cmd = tray::show_menu(self.main, Some(anchor), &items);
+        let result: Result<()> = match cmd {
+            CMD_ABOUT => {
+                show_about(self.main);
+                Ok(())
+            }
+            CMD_QUIT => {
+                unsafe {
+                    let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                Ok(())
+            }
+            CMD_AUTOSTART => self.toggle_autostart(),
+            CMD_UPDATE_CHECK => {
+                update::check_async(&self.updates, self.main, true);
+                Ok(())
+            }
+            CMD_UPDATE_APPLY => self.apply_update(),
+            CMD_REARRANGE => {
+                let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
+                self.arrange_icons(&ids).and_then(|_| self.sync_icons())
+            }
+            CMD_OPEN_DATA => {
+                let _ = std::process::Command::new("explorer.exe").arg(data_dir()).spawn();
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            tracing::error!(error = %format!("{e:#}"), "tray command failed");
+        }
+    }
+
+    fn toggle_autostart(&mut self) -> Result<()> {
+        if autostart::is_enabled() {
+            autostart::disable()?;
+            tracing::info!("autostart disabled");
+        } else {
+            let target = autostart::launch_target().context("locating executable")?;
+            autostart::enable(&target)?;
+            tracing::info!(target = %target.display(), "autostart enabled");
+        }
+        self.settings.autostart_initialized = true;
+        self.settings.save(&data_dir())?;
+        Ok(())
+    }
+
+    fn on_update_result(&mut self, user: bool) {
+        let state = self.updates.lock().unwrap().clone();
+        let Some(tray) = &self.tray else { return };
+        match state {
+            UpdateState::Ready(info) => tray.notify(
+                "Update ready",
+                &format!(
+                    "Version {} is downloaded. Choose \"Install update\" in the tray menu to restart into it.",
+                    info.TargetFullRelease.Version
+                ),
+            ),
+            UpdateState::UpToDate if user => tray.notify("No update", &format!("{VERSION} is the latest version.")),
+            UpdateState::Failed(e) if user => tray.notify("Update check failed", &e),
+            UpdateState::NotInstalled if user => {
+                tray.notify("Updates unavailable", "This copy is not installed with the setup program.")
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_update(&mut self) -> Result<()> {
+        let info = match &*self.updates.lock().unwrap() {
+            UpdateState::Ready(i) => i.clone(),
+            _ => return Ok(()),
+        };
+        tracing::info!(version = %info.TargetFullRelease.Version, "applying update and restarting");
+        self.save("pre-update")?;
+        update::apply_and_restart(&info)?;
+        unsafe {
+            let _ = PostMessageW(Some(self.main), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        Ok(())
     }
 
     fn save(&mut self, reason: &str) -> Result<()> {
@@ -164,21 +408,45 @@ impl App {
     }
 }
 
-fn with_app(f: impl FnOnce(&mut App) -> Result<()>) {
+/// Run `f` with the app. Returns false if the app is busy (re-entrant call); callers then retry.
+fn with_app(f: impl FnOnce(&mut App) -> Result<()>) -> bool {
     APP.with(|a| match a.try_borrow_mut() {
         Ok(mut guard) => {
             if let Some(app) = guard.as_mut()
                 && let Err(e) = f(app)
             {
-                tracing::error!(error = %e, "handler failed");
+                tracing::error!(error = %format!("{e:#}"), "handler failed");
             }
+            true
         }
-        Err(_) => tracing::warn!("re-entrant message ignored"),
-    });
+        Err(_) => false,
+    })
+}
+
+/// Run `f`, or re-arm `timer` to try again shortly if the app is busy.
+fn with_app_or_retry(hwnd: HWND, timer: usize, f: impl FnOnce(&mut App) -> Result<()>) {
+    if !with_app(f) {
+        tracing::debug!(timer, "app busy; retrying");
+        unsafe { SetTimer(Some(hwnd), timer, RETRY_MS, None) };
+    }
+}
+
+/// A left-button release somewhere: if it was on the desktop, sync icons shortly.
+fn on_mouse_up(hwnd: HWND, pt: POINT) {
+    let hit = unsafe { WindowFromPoint(pt) };
+    let cls = class_name(hit);
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()).ok() };
+    let on_desktop =
+        matches!(cls.as_str(), "SysListView32" | "SHELLDLL_DefView" | "WDO.GroupPanel") && Some(root) == progman;
+    if on_desktop {
+        PENDING_DROP.with(|c| c.set(Some(Point::new(pt.x, pt.y))));
+        unsafe { SetTimer(Some(hwnd), TIMER_SYNC, SYNC_DELAY_MS, None) };
+    }
 }
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let tbc = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|a| a.msg_taskbar_created)).unwrap_or(0));
+    let tbc = MSG_TASKBAR_CREATED.with(Cell::get);
     match msg {
         WM_APP_TITLE_MOVED => {
             APP.with(|a| {
@@ -191,35 +459,93 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         WM_APP_TITLE_DROPPED => {
-            with_app(|app| app.on_title_dropped(HWND(wp.0 as *mut _)));
+            PENDING_TITLES.with(|v| v.borrow_mut().push(wp.0 as isize));
+            unsafe { SetTimer(Some(hwnd), TIMER_TITLE_DROPPED, 10, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_TITLE_DROPPED => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app_or_retry(hwnd, TIMER_TITLE_DROPPED, |app| {
+                let titles: Vec<isize> = PENDING_TITLES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+                for t in titles {
+                    app.on_title_dropped(HWND(t as *mut _))?;
+                }
+                Ok(())
+            });
             return LRESULT(0);
         }
         WM_APP_TRAY => {
             if tray::wants_menu(lp) {
-                let header = format!("Windows Desktop Organizer {VERSION}");
-                let cmd = tray::show_menu(
-                    hwnd,
-                    Some(tray::anchor(wp)),
-                    &[
-                        Some((0, header.as_str(), false)),
-                        None,
-                        Some((CMD_ABOUT, "About…", true)),
-                        None,
-                        Some((CMD_QUIT, "Quit", true)),
-                    ],
-                );
-                match cmd {
-                    CMD_ABOUT => show_about(hwnd),
-                    CMD_QUIT => unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    },
-                    _ => {}
+                let anchor = tray::anchor(wp);
+                if !with_app(|app| {
+                    app.tray_menu(anchor);
+                    Ok(())
+                }) {
+                    tracing::debug!("tray click while busy ignored");
                 }
             }
             return LRESULT(0);
         }
+        mousehook::WM_APP_MOUSE_UP => {
+            on_mouse_up(hwnd, POINT { x: wp.0 as isize as i32, y: lp.0 as i32 });
+            return LRESULT(0);
+        }
+        WM_APP_UPDATE => {
+            if wp.0 == 1 {
+                PENDING_UPDATE_USER.with(|c| c.set(true));
+            }
+            unsafe { SetTimer(Some(hwnd), TIMER_UPDATE_RESULT, 10, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_UPDATE_RESULT => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app_or_retry(hwnd, TIMER_UPDATE_RESULT, |app| {
+                app.on_update_result(PENDING_UPDATE_USER.with(Cell::take));
+                Ok(())
+            });
+            return LRESULT(0);
+        }
+        WM_APP_SYNC_REQUEST => {
+            // wParam = 1: lParam carries a drop point (x low word, y high word), as from a drag.
+            if wp.0 == 1 {
+                let (x, y) = ((lp.0 & 0xFFFF) as u16 as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+                PENDING_DROP.with(|c| c.set(Some(Point::new(x, y))));
+            }
+            unsafe { SetTimer(Some(hwnd), TIMER_SYNC, 50, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_SYNC => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app_or_retry(hwnd, TIMER_SYNC, |app| app.sync_icons());
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_POLL => {
+            with_app(|app| app.poll()); // repeating timer: skipping one tick when busy is fine
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_UPDATE => {
+            unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_EVERY_MS, None) };
+            with_app_or_retry(hwnd, TIMER_UPDATE, |app| {
+                if app.settings.check_updates {
+                    update::check_async(&app.updates, app.main, false);
+                }
+                Ok(())
+            });
+            return LRESULT(0);
+        }
         WM_DISPLAYCHANGE => {
             tracing::info!("display change; debouncing");
+            // If busy, the flag is set by the rebuild path anyway; the debounce timer still runs.
+            let _ = with_app(|app| {
+                app.display_pending = true;
+                Ok(())
+            });
             unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 2500, None) };
             return LRESULT(0);
         }
@@ -227,7 +553,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe {
                 let _ = KillTimer(Some(hwnd), wp.0);
             }
-            with_app(|app| {
+            with_app_or_retry(hwnd, TIMER_TRAY_PROMOTE, |app| {
                 if let Some(t) = &app.tray
                     && t.promote_if_unset()
                 {
@@ -241,7 +567,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe {
                 let _ = KillTimer(Some(hwnd), wp.0);
             }
-            with_app(|app| app.rebuild());
+            with_app_or_retry(hwnd, wp.0, |app| {
+                if TRAY_READD.with(Cell::take)
+                    && let Some(t) = &app.tray
+                {
+                    t.readd();
+                }
+                app.rebuild()
+            });
             return LRESULT(0);
         }
         WM_CLOSE => {
@@ -251,7 +584,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         WM_DESTROY => {
-            with_app(|app| {
+            mousehook::stop();
+            let _ = with_app(|app| {
                 app.panels.clear();
                 app.tray = None; // removes the notification icon
                 Ok(())
@@ -261,10 +595,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         m if tbc != 0 && m == tbc => {
             tracing::info!("Explorer restarted (TaskbarCreated); rebuilding shortly");
-            with_app(|app| {
-                if let Some(t) = &app.tray {
-                    t.readd();
-                }
+            TRAY_READD.with(|c| c.set(true));
+            let _ = with_app(|app| {
+                app.view = None;
+                app.display_pending = true;
                 Ok(())
             });
             unsafe { SetTimer(Some(hwnd), TIMER_EXPLORER, 1500, None) };
@@ -296,6 +630,17 @@ fn show_about(owner: HWND) {
 
 pub fn running_instance() -> Option<HWND> {
     unsafe { FindWindowW(MAIN_CLASS, PCWSTR::null()).ok() }
+}
+
+/// Ask a running instance to re-read icon positions.
+pub fn request_sync(at: Option<(i32, i32)>) -> Result<()> {
+    let h = running_instance().context("organizer is not running")?;
+    let (wp, lp) = match at {
+        Some((x, y)) => (1usize, ((y as u16 as isize) << 16) | (x as u16 as isize)),
+        None => (0, 0),
+    };
+    unsafe { PostMessageW(Some(h), WM_APP_SYNC_REQUEST, WPARAM(wp), LPARAM(lp))? };
+    Ok(())
 }
 
 /// Ask a running instance to exit.
@@ -349,6 +694,7 @@ pub fn run() -> Result<()> {
     };
     set_main_window(main);
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    MSG_TASKBAR_CREATED.with(|c| c.set(msg_taskbar_created));
 
     let gfx = GraphicsDevice::new().context("creating Direct3D/Direct2D device")?;
     let tray = match TrayIcon::add(main, &format!("Windows Desktop Organizer {VERSION}")) {
@@ -358,20 +704,44 @@ pub fn run() -> Result<()> {
             None
         }
     };
+    let mut settings = Settings::load(&data_dir());
+    if autostart::is_installed_build() && !settings.autostart_initialized {
+        // First run of the installed app: start with Windows by default (user can untick in the tray).
+        if let Some(target) = autostart::launch_target() {
+            match autostart::enable(&target) {
+                Ok(()) => tracing::info!(target = %target.display(), "autostart enabled on first run"),
+                Err(e) => tracing::warn!(error = %e, "enabling autostart failed"),
+            }
+        }
+        settings.autostart_initialized = true;
+        let _ = settings.save(&data_dir());
+    }
     let mut app = App {
         store,
         doc,
         topo: Topology::default(),
         host: None,
         panels: HashMap::new(),
-        msg_taskbar_created,
         gfx,
         tray,
+        main,
+        settings,
+        updates: Default::default(),
+        view: None,
+        known: None,
+        last_pos: HashMap::new(),
+        last_count: -1,
+        display_pending: false,
     };
     app.rebuild()?;
     APP.with(|a| *a.borrow_mut() = Some(app));
     // Explorer creates the NotifyIconSettings entry shortly after the first NIM_ADD.
-    unsafe { SetTimer(Some(main), TIMER_TRAY_PROMOTE, 3000, None) };
+    unsafe {
+        SetTimer(Some(main), TIMER_TRAY_PROMOTE, 3000, None);
+        SetTimer(Some(main), TIMER_POLL, POLL_MS, None);
+        SetTimer(Some(main), TIMER_UPDATE, UPDATE_FIRST_MS, None);
+    }
+    mousehook::start(main);
 
     let mut msg = MSG::default();
     unsafe {

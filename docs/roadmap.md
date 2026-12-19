@@ -17,15 +17,15 @@
 - [x] Single instance (main window class), `quit` command, rolling daily logs, release builds without console
 - [x] Tray icon (About / Quit), auto-promoted to the visible tray on first run, re-added after Explorer restart; app icon + version resource
 - [x] One shared D3D/D2D/DirectComposition device for all panels (~190 MB → ~60 MB)
-- [ ] Start with Windows (tray toggle)
-- [ ] Group panels: create/rename/delete, move/resize, colour/opacity, title bar, collapse
-- [ ] Drag icons from the desktop into groups (detect icon drops in group areas, re-flow the group)
-- [ ] Apply layout on startup and on topology change; capture changes per topology
+- [x] Start with Windows (tray toggle; enabled on first run of the installed app; removed on uninstall)
+- [ ] Group panels: create/rename/delete, resize, colour/opacity, collapse (move by title drag: done)
+- [x] Drag icons into / out of / between groups and re-order inside a group (mouse-release detection + position reconciliation); new desktop files go to the default group; icons moved by Windows/installers snap back; drops on a portal bounce back
+- [~] Apply layout on startup and on topology change (debounced rebuild done; real hot-plug/Sunshine test pending); capture changes per topology
 - [ ] Named layouts and backups UI (restore with preview)
 - [ ] Folder portal group (live folder view, open/drag out/context menu)
 - [ ] Settings window (egui)
-- [ ] In-app update check (notify + one-click)
-- [ ] Seed the first layout from the existing Fences arrangement (one-off, local)
+- [x] In-app update check from GitHub Releases (on start + daily + tray), notification, one-click install & restart
+- [x] Seed the first layout from the existing Fences arrangement (one-off, local)
 
 ## M3: AI
 - [ ] Typed command batch schema (create_group, move_items, …) with validation, diff preview, backup and undo

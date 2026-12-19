@@ -1545,12 +1545,13 @@ dependencies = [
 
 [[package]]
 name = "wdo-app"
-version = "0.0.3"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "directories",
  "embed-resource",
+ "serde",
  "serde_json",
  "tracing",
  "tracing-appender",
@@ -1563,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-core"
-version = "0.0.3"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1576,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-platform"
-version = "0.0.3"
+version = "0.1.0"
 dependencies = [
  "thiserror",
  "tracing",

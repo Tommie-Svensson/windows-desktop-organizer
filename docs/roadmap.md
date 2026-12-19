@@ -51,3 +51,9 @@
 - [x] Right-click inside icon groups opens the group menu
 - [x] Folder views: icon sizes 32–256 px, background thumbnail workers
 - [x] Snapping (edges, neighbours, grid), whole-cell resizing, configurable group spacing enforced on move/resize/AI edits, Fit size to icons
+
+## 0.4.1 fixes
+- [x] Folder-view scrollbar can be dragged (moved clear of the resize strip) and clicked to page
+- [x] Icons move along live while a group is moved or resized
+- [x] Icon groups can't be resized smaller than their icons need (bigger is fine)
+- [x] Icons centred in their cells (equal left/right padding), using Explorer's icon size

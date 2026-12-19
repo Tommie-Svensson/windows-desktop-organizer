@@ -56,6 +56,7 @@ const TIMER_UPDATE_RESULT: usize = 8;
 const TIMER_DEFERRED: usize = 9;
 const TIMER_MCP: usize = 10;
 const TIMER_RESIZE: usize = 11;
+const TIMER_LIVE_ICONS: usize = 12;
 /// Retry delay when a message arrives while the app is busy (COM calls into Explorer pump messages).
 const RETRY_MS: u32 = 150;
 const CMD_ABOUT: u32 = 1001;
@@ -104,6 +105,8 @@ pub fn data_dir() -> PathBuf {
 
 /// Gap between groups (from settings; read by `metrics()`).
 static SPACING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(engine::DEFAULT_SPACING);
+/// Explorer's desktop icon size (read from the desktop view).
+static ICON_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(48);
 
 /// Metrics matching the previous Fences look (91 px icon pitch).
 pub fn metrics() -> Metrics {
@@ -113,6 +116,7 @@ pub fn metrics() -> Metrics {
         padding: 12,
         parked_width: 300,
         spacing: SPACING.load(std::sync::atomic::Ordering::Relaxed),
+        icon_px: ICON_PX.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
@@ -159,6 +163,15 @@ struct App {
     mcp_rx: Option<std::sync::mpsc::Receiver<UiRequest>>,
     /// Documents to return to for "undo" (latest last), from AI changes and setup restores.
     undo: Vec<(String, Document)>,
+    /// Icons following a group that is being moved / resized.
+    live: Option<LiveIcons>,
+}
+
+/// Member icons of a group being dragged (looked up once per drag).
+struct LiveIcons {
+    key: isize,
+    members: Vec<wdo_platform::desktop::DesktopIcon>,
+    last: Rect,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -173,6 +186,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     // Inputs that may arrive while `APP` is borrowed (re-entrancy); consumed by the next handler run.
     static PENDING_DROP: Cell<Option<Point>> = const { Cell::new(None) };
+    /// Title strip of the group being dragged (its icons follow on `TIMER_LIVE_ICONS`).
+    static LIVE_TITLE: Cell<isize> = const { Cell::new(0) };
     static PENDING_TITLES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static PENDING_UPDATE_USER: Cell<bool> = const { Cell::new(false) };
     static TRAY_READD: Cell<bool> = const { Cell::new(false) };
@@ -327,7 +342,10 @@ impl App {
                             && i.pos.y >= body.1 - m.icon_cell.h
                             && i.pos.y < body.3
                     })
-                    .map(|i| (i.pos.x, i.pos.y, i.pos.x + iw, i.pos.y + ih))
+                    .map(|i| {
+                        let cx = i.pos.x + m.icon_px / 2;
+                        (cx - iw / 2, i.pos.y, cx + iw / 2, i.pos.y + ih)
+                    })
                     .collect();
                 mousehook::Zone { title: p.title.0 as isize, body, icons }
             })
@@ -338,7 +356,13 @@ impl App {
 
     fn view(&mut self) -> Result<&DesktopView> {
         if self.view.is_none() {
-            self.view = Some(DesktopView::open().context("opening desktop view")?);
+            let v = DesktopView::open().context("opening desktop view")?;
+            if let Ok(px) = v.icon_size()
+                && (16..=256).contains(&px)
+            {
+                ICON_PX.store(px, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.view = Some(v);
         }
         Ok(self.view.as_ref().expect("just set"))
     }
@@ -464,6 +488,49 @@ impl App {
     fn on_title_moved(&self, title: HWND) {
         if let Some((_, p, _)) = self.panels.get(&(title.0 as isize)) {
             p.follow_title();
+            // Move the group's icons along (on a timer: needs `&mut self` and COM calls).
+            if LIVE_TITLE.with(Cell::get) != title.0 as isize {
+                LIVE_TITLE.with(|c| c.set(title.0 as isize));
+                unsafe { SetTimer(Some(self.main), TIMER_LIVE_ICONS, 30, None) };
+            }
+        }
+    }
+
+    /// Re-place the icons of the panel `key` for its current (moving / resizing) rectangle.
+    /// Member icons are looked up once per drag; later ticks only send positions.
+    fn live_icons(&mut self, key: isize) -> Result<()> {
+        let Some((gid, p, collapsed)) = self.panels.get(&key) else { return Ok(()) };
+        if *collapsed {
+            return Ok(());
+        }
+        let (gid, rect) = (*gid, p.rect());
+        if self.live.as_ref().map(|l| l.key) != Some(key) {
+            let Some(g) = self.doc.group(gid).filter(|g| g.kind == GroupKind::Icons) else { return Ok(()) };
+            let items: Vec<String> = g.items.iter().map(|i| i.0.to_lowercase()).collect();
+            let icons = self.view()?.icons()?;
+            let members = items
+                .iter()
+                .filter_map(|it| icons.iter().find(|i| i.parsing_name.to_lowercase() == *it).cloned())
+                .collect();
+            self.live = Some(LiveIcons { key, members, last: Rect::default() });
+        }
+        let Some(live) = self.live.as_mut() else { return Ok(()) };
+        if live.last == rect {
+            return Ok(());
+        }
+        live.last = rect;
+        let members = live.members.clone();
+        let slots = engine::icon_slots(rect, members.len(), &metrics());
+        let moves: Vec<_> = members.iter().zip(slots).collect();
+        self.view()?.set_positions(&moves)?;
+        Ok(())
+    }
+
+    fn end_live_icons(&mut self) {
+        self.live = None;
+        LIVE_TITLE.with(|c| c.set(0));
+        unsafe {
+            let _ = KillTimer(Some(self.main), TIMER_LIVE_ICONS);
         }
     }
 
@@ -479,6 +546,7 @@ impl App {
 
     fn on_title_dropped(&mut self, title: HWND) -> Result<()> {
         let key = title.0 as isize;
+        self.end_live_icons();
         let Some((gid, p, collapsed)) = self.panels.get(&key) else { return Ok(()) };
         let (gid, mut rect, collapsed) = (*gid, p.rect(), *collapsed);
         // Keep groups on-screen (inside the work area), never overlapping and `spacing` apart:
@@ -524,18 +592,17 @@ impl App {
     fn resize_candidate(&self, d: &ResizeDrag) -> Rect {
         let c = cursor_pos();
         let others = self.other_rects(d.key);
-        let grid = self
-            .panels
-            .get(&d.key)
-            .and_then(|(gid, _, _)| self.doc.group(*gid))
-            .filter(|_| self.settings.snap_panels)
-            .map(size_grid);
+        let group = self.panels.get(&d.key).and_then(|(gid, _, _)| self.doc.group(*gid));
+        let grid = group.filter(|_| self.settings.snap_panels).map(size_grid);
+        // Icon groups never get smaller than their icons need (folder views scroll instead).
+        let contain = group.filter(|g| g.kind == GroupKind::Icons).map(|g| (size_grid(g), g.items.len()));
         let limits = engine::ResizeLimits {
             min: engine::min_panel_size(&metrics()),
             bounds: self.bounds_for(d.start_rect),
             others: &others,
             gap: self.settings.panel_spacing,
             grid,
+            contain,
         };
         engine::constrain_resize(
             d.start_rect,
@@ -553,11 +620,12 @@ impl App {
         if let Some((_, p, _)) = self.panels.get(&d.key) {
             p.set_rect(r)?;
         }
-        Ok(())
+        self.live_icons(d.key)
     }
 
     fn on_resize_end(&mut self) -> Result<()> {
         let Some(d) = self.resize.take() else { return Ok(()) };
+        self.end_live_icons();
         let r = self.resize_candidate(&d);
         let Some((gid, p, collapsed)) = self.panels.get(&d.key) else { return Ok(()) };
         let (gid, collapsed) = (*gid, *collapsed);
@@ -1161,9 +1229,8 @@ fn on_mouse_up(hwnd: HWND, pt: POINT) {
     let cls = class_name(hit);
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
     let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()).ok() };
-    let on_desktop = matches!(cls.as_str(), "SysListView32" | "SHELLDLL_DefView" | "WDO.GroupPanel")
-        && Some(root) == progman
-        && !wpanel::is_portal_body(hit);
+    // Releases on our own title strips / resize grips end a group move/resize, not an icon drag.
+    let on_desktop = matches!(cls.as_str(), "SysListView32" | "SHELLDLL_DefView") && Some(root) == progman;
     if on_desktop {
         PENDING_DROP.with(|c| c.set(Some(Point::new(pt.x, pt.y))));
         unsafe { SetTimer(Some(hwnd), TIMER_SYNC, SYNC_DELAY_MS, None) };
@@ -1201,6 +1268,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_APP_RESIZE_BEGIN | WM_APP_GROUP_MENU | WM_APP_TITLE_RENAME => {
             DEFERRED.with(|d| d.borrow_mut().push((msg, wp.0, lp.0)));
             unsafe { SetTimer(Some(hwnd), TIMER_DEFERRED, 1, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_LIVE_ICONS => {
+            let key = LIVE_TITLE.with(Cell::get);
+            if key == 0 {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), wp.0);
+                }
+            } else {
+                let _ = with_app(|app| app.live_icons(key)); // skipped when busy; next tick catches up
+            }
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_RESIZE => {
@@ -1532,6 +1610,7 @@ pub fn run() -> Result<()> {
         mcp: None,
         mcp_rx: None,
         undo: Vec::new(),
+        live: None,
     };
     app.rebuild()?;
     if app.settings.mcp_enabled

@@ -401,7 +401,7 @@ impl CompositionSurface {
         top: f32,
         cells: &[PortalCell<'_>],
         message: Option<&str>,
-        scrollbar: Option<(f32, f32)>,
+        scrollbar: Option<(f32, f32, bool)>,
     ) -> crate::Result<()> {
         let (w, h) = (self.width as f32, self.height as f32);
         unsafe {
@@ -499,12 +499,14 @@ impl CompositionSurface {
                 );
             }
             self.dc.PopAxisAlignedClip();
-            if let Some((t, th)) = scrollbar {
-                let b = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.45 }, None)?;
+            if let Some((t, th, active)) = scrollbar {
+                // Thumb 6 px wide, 10 px in from the right edge (clear of the resize strip).
+                let a = if active { 0.85 } else { 0.5 };
+                let b = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None)?;
                 let r = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: w - 8.0, top: t, right: w - 4.0, bottom: t + th },
-                    radiusX: 2.0,
-                    radiusY: 2.0,
+                    rect: D2D_RECT_F { left: w - 16.0, top: t, right: w - 10.0, bottom: t + th },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
                 };
                 self.dc.FillRoundedRectangle(&r, &b);
             }

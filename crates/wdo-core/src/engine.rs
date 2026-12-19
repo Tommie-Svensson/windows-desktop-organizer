@@ -49,11 +49,22 @@ pub struct Metrics {
     pub parked_width: i32,
     /// Gap kept between panels (and to the screen edges when snapping).
     pub spacing: i32,
+    /// Explorer's desktop icon size (px). An icon's position is the top-left of the icon image
+    /// and its label is centred below it, so icons are offset by `(icon_cell.w - icon_px) / 2`
+    /// to sit centred in their cell (equal padding left and right).
+    pub icon_px: i32,
 }
 
 impl Default for Metrics {
     fn default() -> Self {
-        Self { icon_cell: Size::new(91, 91), title_height: 30, padding: 6, parked_width: 260, spacing: DEFAULT_SPACING }
+        Self {
+            icon_cell: Size::new(91, 91),
+            title_height: 30,
+            padding: 6,
+            parked_width: 260,
+            spacing: DEFAULT_SPACING,
+            icon_px: 91,
+        }
     }
 }
 
@@ -208,10 +219,11 @@ pub fn icon_slots(group: Rect, count: usize, m: &Metrics) -> Vec<Point> {
     let inner_y = group.y + m.title_height + m.padding;
     let inner_w = (group.w - 2 * m.padding).max(m.icon_cell.w);
     let cols = (inner_w / m.icon_cell.w).max(1) as usize;
+    let dx = (m.icon_cell.w - m.icon_px).max(0) / 2;
     (0..count)
         .map(|i| {
             let (r, c) = (i / cols, i % cols);
-            Point::new(inner_x + c as i32 * m.icon_cell.w, inner_y + r as i32 * m.icon_cell.h)
+            Point::new(inner_x + dx + c as i32 * m.icon_cell.w, inner_y + r as i32 * m.icon_cell.h)
         })
         .collect()
 }
@@ -279,6 +291,8 @@ pub struct ResizeLimits<'a> {
     pub gap: i32,
     /// Snap the size to whole cells.
     pub grid: Option<SizeGrid>,
+    /// Never get smaller than needed to show this many cells of this grid (icon groups).
+    pub contain: Option<(SizeGrid, usize)>,
 }
 
 /// New rectangle for a resize that moves the right and/or bottom edge by (dx, dy) from `start`.
@@ -314,6 +328,24 @@ pub fn constrain_resize(start: Rect, right: bool, bottom: bool, dx: i32, dy: i32
         }
         if bottom {
             h = SizeGrid::snap(h, g.base.h, g.cell.h, max_h.max(h));
+        }
+    }
+    if let Some((g, n)) = l.contain
+        && n > 0
+    {
+        let n = n as i32;
+        let cols = |w: i32| ((w - g.base.w) / g.cell.w).max(1);
+        let rows = |h: i32| ((h - g.base.h) / g.cell.h).max(1);
+        // Two passes: a corner drag may need a few more rows *or* columns.
+        for _ in 0..2 {
+            if bottom {
+                let need = g.base.h + (n + cols(w) - 1) / cols(w) * g.cell.h;
+                h = h.max(need.min(max_h.max(start.h)));
+            }
+            if right {
+                let need = g.base.w + (n + rows(h) - 1) / rows(h) * g.cell.w;
+                w = w.max(need.min(max_w.max(start.w)));
+            }
         }
     }
     let r = Rect::new(start.x, start.y, w.max(1), h.max(1));
@@ -548,7 +580,7 @@ mod tests {
         let bounds = Rect::new(0, 0, 2000, 1000);
         let start = Rect::new(100, 100, 400, 300);
         let others = [Rect::new(600, 120, 300, 300), Rect::new(100, 600, 300, 200)];
-        let l = ResizeLimits { min, bounds, others: &others, gap: 16, grid: None };
+        let l = ResizeLimits { min, bounds, others: &others, gap: 16, grid: None, contain: None };
         // grow right: stops `gap` before the neighbour at x=600
         let r = constrain_resize(start, true, false, 1000, 0, &l);
         assert_eq!(r, Rect::new(100, 100, 600 - 16 - 100, 300));
@@ -577,7 +609,7 @@ mod tests {
         assert_eq!(grid.size(5, 2), Size::new(24 + 455, 54 + 196));
         let bounds = Rect::new(0, 0, 3000, 1400);
         let start = Rect::new(100, 100, 479, 250);
-        let l = ResizeLimits { min: min_panel_size(&m), bounds, others: &[], gap: 16, grid: Some(grid) };
+        let l = ResizeLimits { min: min_panel_size(&m), bounds, others: &[], gap: 16, grid: Some(grid), contain: None };
         // +40 px is less than half a cell: stays at 5 columns; +50 rounds to 6
         assert_eq!(constrain_resize(start, true, false, 40, 0, &l).w, 479);
         assert_eq!(constrain_resize(start, true, false, 50, 0, &l).w, 570);
@@ -588,6 +620,47 @@ mod tests {
         let r = constrain_resize(start, true, false, 80, 0, &l);
         assert!(r.right() + 16 <= others[0].x, "{r:?}");
         assert_eq!(r.w, 479);
+    }
+
+    #[test]
+    fn resize_never_hides_icons() {
+        let m = Metrics { icon_cell: Size::new(91, 98), title_height: 30, padding: 12, ..Metrics::default() };
+        let grid = SizeGrid::icons(&m);
+        let bounds = Rect::new(0, 0, 3000, 1400);
+        let start = Rect::new(100, 100, 479, 250); // 5 x 2 = 10 icons
+        let l = ResizeLimits {
+            min: min_panel_size(&m),
+            bounds,
+            others: &[],
+            gap: 16,
+            grid: Some(grid),
+            contain: Some((grid, 10)),
+        };
+        // narrower by two columns -> needs 4 rows; only the right edge moves: width stays 5 cols
+        assert_eq!(constrain_resize(start, true, false, -200, 0, &l).w, 479);
+        // shorter: can't lose the second row
+        assert_eq!(constrain_resize(start, false, true, 0, -120, &l).h, 250);
+        // corner: narrower -> grows rows so all 10 still fit (3 cols x 4 rows)
+        let r = constrain_resize(start, true, true, -182, 0, &l);
+        let (c, rws) = ((r.w - 24) / 91, (r.h - 54) / 98);
+        assert!(c * rws >= 10, "{r:?}");
+        // bigger is always fine
+        assert_eq!(constrain_resize(start, true, true, 182, 196, &l).w, 479 + 182);
+        // without icons nothing is enforced beyond the minimum
+        let l0 = ResizeLimits { contain: Some((grid, 0)), ..l.clone() };
+        assert_eq!(constrain_resize(start, true, false, -400, 0, &l0).w, 115);
+    }
+
+    #[test]
+    fn icons_are_centred_in_their_cells() {
+        let m =
+            Metrics { icon_cell: Size::new(91, 98), title_height: 30, padding: 12, icon_px: 48, ..Metrics::default() };
+        let s = icon_slots(Rect::new(100, 0, 479, 250), 5, &m);
+        // first icon image starts 21 px into the cell; last cell's right gap equals the left gap
+        assert_eq!(s[0].x, 100 + 12 + 21);
+        let left_gap = s[0].x - 100;
+        let right_gap = 100 + 479 - (s[4].x + 48);
+        assert!((left_gap - right_gap).abs() <= 1, "{left_gap} vs {right_gap}");
     }
 
     #[test]

@@ -122,6 +122,14 @@ impl DesktopView {
         Ok(out)
     }
 
+    /// Desktop icon image size in px (View > Small/Medium/Large icons: 32/48/96 at 100 %).
+    pub fn icon_size(&self) -> crate::Result<i32> {
+        let mut mode = windows::Win32::UI::Shell::FOLDERVIEWMODE::default();
+        let mut size = 0i32;
+        unsafe { self.view.GetViewModeAndIconSize(&mut mode, &mut size)? };
+        Ok(size)
+    }
+
     /// Number of items in the desktop view (cheap; used to detect added/removed files).
     pub fn item_count(&self) -> crate::Result<i32> {
         unsafe { self.view.ItemCount(SVGIO_ALLVIEW) }

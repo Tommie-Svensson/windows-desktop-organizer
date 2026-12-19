@@ -43,6 +43,13 @@ use crate::render::{CompositionSurface, PortalCell, Rgba};
 
 /// Posted by a folder watcher to the main window. `wParam` = portal body HWND.
 pub const WM_APP_PORTAL_CHANGED: u32 = WM_APP + 31;
+/// Scrollbar position: distance of the thumb's right edge from the body's right edge (clear of
+/// the panel's 7 px resize strip), thumb width and extra hit width to its left.
+const SB_RIGHT: i32 = 10;
+pub const SB_WIDTH: i32 = 6;
+const SB_HIT: i32 = 12;
+/// Keep the scrollbar clear of the corner resize grip.
+const SB_BOTTOM_GAP: i32 = 14;
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
 /// Hard cap so a huge folder can't stall the UI thread.
 const MAX_ENTRIES: usize = 3000;
@@ -367,6 +374,9 @@ pub struct PortalView {
     /// Button pressed on an item at this client point (drag detection).
     pub press: Option<(POINT, usize)>,
     pub tracking_leave: bool,
+    /// Scrollbar thumb being dragged: cursor offset from the thumb top.
+    pub sb_drag: Option<f32>,
+    pub sb_hover: bool,
     watcher: Option<FolderWatcher>,
 }
 
@@ -378,6 +388,8 @@ impl PortalView {
             error: None,
             icons: HashMap::new(),
             pending: std::collections::HashSet::new(),
+            sb_drag: None,
+            sb_hover: false,
             body: 0,
             notify: 0,
             scroll: 0,
@@ -555,15 +567,59 @@ impl PortalView {
             (None, true) => Some("This folder is empty".to_string()),
             _ => None,
         };
+        let scrollbar = self.thumb(w, h).map(|(top, th)| (top, th, self.sb_drag.is_some() || self.sb_hover));
+        surf.draw_portal(fill, radius, self.cfg.title_h as f32, &cells, message.as_deref(), scrollbar)
+    }
+
+    /// Scrollbar track (top, length) in client px.
+    fn track(&self, h: i32) -> (f32, f32) {
+        let top = self.cfg.title_h as f32 + 4.0;
+        (top, (h - self.cfg.title_h - 8 - SB_BOTTOM_GAP) as f32)
+    }
+
+    /// Scrollbar thumb (top, height) when the content is taller than the view.
+    pub fn thumb(&self, w: i32, h: i32) -> Option<(f32, f32)> {
         let content = self.content_height(w);
         let view = self.view_height(h);
-        let scrollbar = (content > view).then(|| {
-            let track = (h - self.cfg.title_h - 8) as f32;
-            let th = (track * view as f32 / content as f32).max(24.0);
-            let top = self.cfg.title_h as f32 + 4.0 + (track - th) * self.scroll as f32 / (content - view) as f32;
-            (top, th)
-        });
-        surf.draw_portal(fill, radius, self.cfg.title_h as f32, &cells, message.as_deref(), scrollbar)
+        (content > view).then(|| {
+            let (t0, track) = self.track(h);
+            let th = (track * view as f32 / content as f32).max(28.0);
+            (t0 + (track - th) * self.scroll as f32 / (content - view) as f32, th)
+        })
+    }
+
+    /// Is the client point on the scrollbar strip?
+    pub fn on_scrollbar(&self, pt: POINT, w: i32, h: i32) -> bool {
+        self.thumb(w, h).is_some()
+            && pt.x >= w - SB_RIGHT - SB_HIT
+            && pt.x < w - SB_RIGHT + 4
+            && pt.y > self.cfg.title_h
+    }
+
+    /// Press on the scrollbar: grab the thumb (returns true) or page towards the click.
+    pub fn scrollbar_press(&mut self, pt: POINT, w: i32, h: i32) -> bool {
+        let Some((top, th)) = self.thumb(w, h) else { return false };
+        let y = pt.y as f32;
+        if y >= top && y < top + th {
+            self.sb_drag = Some(y - top);
+            return true;
+        }
+        let page = self.view_height(h) - self.cfg.cell.1 / 2;
+        self.scroll += if y < top { -page } else { page };
+        self.clamp_scroll(w, h);
+        false
+    }
+
+    /// Thumb dragged so that the cursor is at client y. Returns true if the position changed.
+    pub fn scrollbar_drag(&mut self, y: i32, w: i32, h: i32) -> bool {
+        let (Some(grab), Some((_, th))) = (self.sb_drag, self.thumb(w, h)) else { return false };
+        let (t0, track) = self.track(h);
+        let span = (track - th).max(1.0);
+        let frac = ((y as f32 - grab - t0) / span).clamp(0.0, 1.0);
+        let max = (self.content_height(w) - self.view_height(h)).max(0);
+        let before = self.scroll;
+        self.scroll = (frac * max as f32).round() as i32;
+        before != self.scroll
     }
 }
 

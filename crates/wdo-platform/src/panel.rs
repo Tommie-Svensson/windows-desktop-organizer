@@ -20,14 +20,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::Graphics::Gdi::{MapWindowPoints, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetParent, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA,
-    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
-    WM_APP, WM_CONTEXTMENU, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetParent,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_APP, WM_CONTEXTMENU, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
 };
 use windows_core::{PCWSTR, w};
 
@@ -120,6 +120,16 @@ fn snap_dragged(title: HWND, pos: &mut WINDOWPOS) {
     pos.y += s.y - r.y;
 }
 
+const SCROLL_TIMER: usize = 1;
+
+/// Primary (usually left) mouse button is down (respects swapped buttons).
+fn primary_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    let swapped = unsafe { GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON) } != 0;
+    let vk = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+    unsafe { GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0 }
+}
+
 fn shared_for(body: HWND) -> Option<Rc<Shared>> {
     REGISTRY.with(|r| r.borrow().get(&(body.0 as isize)).and_then(Weak::upgrade))
 }
@@ -205,9 +215,11 @@ fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
                     }
                     pv.tracking_leave = true;
                 }
-                let hov = pv.hit(pt, w, h);
-                let changed = hov != pv.hover;
+                let bar = pv.on_scrollbar(pt, w, h);
+                let hov = if bar { None } else { pv.hit(pt, w, h) };
+                let changed = hov != pv.hover || bar != pv.sb_hover;
                 pv.hover = hov;
+                pv.sb_hover = bar;
                 let mut drag = None;
                 if let Some((p0, i)) = pv.press
                     && ((pt.x - p0.x).abs() > unsafe { GetSystemMetrics(SM_CXDRAG) }
@@ -234,12 +246,25 @@ fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
                 let mut pv = sh.portal.as_ref()?.borrow_mut();
                 pv.tracking_leave = false;
                 pv.hover = None;
+                pv.sb_hover = false;
                 pv.press = None;
             }
             sh.redraw_body();
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
+            let on_bar = sh.portal.as_ref()?.borrow().on_scrollbar(pt, w, h);
+            if on_bar {
+                let grabbed = sh.portal.as_ref()?.borrow_mut().scrollbar_press(pt, w, h);
+                if grabbed {
+                    // Track with a timer (mouse capture is unreliable for children of Progman).
+                    unsafe {
+                        SetTimer(Some(hwnd), SCROLL_TIMER, 15, None);
+                    }
+                }
+                sh.redraw_body();
+                return Some(LRESULT(0));
+            }
             {
                 let mut pv = sh.portal.as_ref()?.borrow_mut();
                 let i = pv.hit(pt, w, h);
@@ -247,6 +272,27 @@ fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
                 pv.press = i.map(|i| (pt, i));
             }
             sh.redraw_body();
+            Some(LRESULT(0))
+        }
+        WM_TIMER => {
+            let dragging = sh.portal.as_ref()?.borrow().sb_drag.is_some();
+            if dragging && primary_button_down() {
+                let mut c = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut c);
+                    let _ = ScreenToClient(hwnd, &mut c);
+                }
+                let changed = sh.portal.as_ref()?.borrow_mut().scrollbar_drag(c.y, w, h);
+                if changed {
+                    sh.redraw_body();
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), SCROLL_TIMER);
+                }
+                sh.portal.as_ref()?.borrow_mut().sb_drag = None;
+                sh.redraw_body();
+            }
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {

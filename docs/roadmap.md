@@ -4,7 +4,7 @@
 - [x] Workspace, licences, CI (fmt, clippy, test), Velopack release workflow
 - [x] Core model: monitor keys, topology fingerprint, per-topology placements, resolve (exact/remapped/derived/parked), icon grid, storage + backups
 - [x] Diagnostics: `diag monitors`, `diag icons`
-- [ ] First tagged release `v0.1.0` to prove install → update → data kept
+- [x] Release pipeline proven: v0.0.1 → v0.0.2 installed per-user, upgraded in place, data in %APPDATA% kept, delta package produced
 
 ## M1: Spikes (de-risk)
 - [x] Icon positioning with `SelectAndPositionItems` on 26H2 (requires auto-arrange off; Fences must be disabled)

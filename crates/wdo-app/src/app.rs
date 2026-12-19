@@ -60,6 +60,13 @@ const UPDATE_EVERY_MS: u32 = 24 * 60 * 60 * 1000;
 const WM_APP_SYNC_REQUEST: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 40;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+static UPDATED_TO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Called by the Velopack hook when the app restarts after applying an update.
+pub fn set_updated_to(version: String) {
+    let _ = UPDATED_TO.set(version);
+}
+
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("WindowsDesktopOrganizer")
@@ -368,6 +375,14 @@ impl App {
 
     fn on_update_result(&mut self, user: bool) {
         let state = self.updates.lock().unwrap().clone();
+        match &state {
+            UpdateState::Ready(i) => {
+                tracing::info!(version = %i.TargetFullRelease.Version, "update downloaded and ready")
+            }
+            UpdateState::UpToDate => tracing::info!("no update available"),
+            UpdateState::Failed(e) => tracing::warn!(error = %e, "update check failed"),
+            _ => {}
+        }
         let Some(tray) = &self.tray else { return };
         match state {
             UpdateState::Ready(info) => tray.notify(
@@ -742,6 +757,15 @@ pub fn run() -> Result<()> {
         SetTimer(Some(main), TIMER_UPDATE, UPDATE_FIRST_MS, None);
     }
     mousehook::start(main);
+    if let Some(v) = UPDATED_TO.get() {
+        tracing::info!(version = %v, "restarted after update");
+        with_app(|app| {
+            if let Some(t) = &app.tray {
+                t.notify("Windows Desktop Organizer updated", &format!("Now running version {v}."));
+            }
+            Ok(())
+        });
+    }
 
     let mut msg = MSG::default();
     unsafe {

@@ -89,6 +89,7 @@ enum Diag {
 fn main() -> Result<()> {
     // Must run first: handles Velopack install/update/uninstall hooks and exits early for them.
     velopack::VelopackApp::build()
+        .on_restarted(|v| app::set_updated_to(v.to_string()))
         .on_before_uninstall_fast_callback(|_| {
             // Don't leave a Run entry pointing at a deleted program. User data in %APPDATA% is kept.
             let _ = wdo_platform::autostart::disable();

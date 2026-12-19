@@ -28,11 +28,15 @@ use wdo_platform::desktop::DesktopView;
 use wdo_platform::host::{DesktopWindows, class_name, find_desktop_windows};
 use wdo_platform::monitors;
 use wdo_platform::panel::{
-    GripKind, Panel, PanelStyle, WM_APP_RESIZE_BEGIN, WM_APP_TITLE_DROPPED, WM_APP_TITLE_MOVED, set_main_window,
+    self as wpanel, GripKind, Panel, PanelStyle, WM_APP_GROUP_MENU, WM_APP_RESIZE_BEGIN, WM_APP_TITLE_DROPPED,
+    WM_APP_TITLE_MOVED, WM_APP_TITLE_RENAME, set_main_window,
 };
+use wdo_platform::portal::{self, PortalConfig, WM_APP_PORTAL_CHANGED};
 use wdo_platform::render::{GraphicsDevice, Rgba};
 use wdo_platform::tray::{self, MenuItem, TrayIcon, WM_APP_TRAY};
 use wdo_platform::{autostart, mousehook};
+
+mod groups;
 
 use crate::mcp::{self, McpServer, UiOp, UiRequest, WM_APP_MCP};
 use crate::settings::Settings;
@@ -64,6 +68,10 @@ const CMD_OPEN_DATA: u32 = 1007;
 const CMD_MCP_TOGGLE: u32 = 1008;
 const CMD_MCP_COPY: u32 = 1009;
 const CMD_UNDO: u32 = 1010;
+const CMD_NEW_GROUP: u32 = 1011;
+const CMD_NEW_PORTAL: u32 = 1012;
+/// Edit group N (index into `doc.groups`) = CMD_EDIT_GROUP + N.
+const CMD_EDIT_GROUP: u32 = 1300;
 /// Save to setup slot N = CMD_SAVE_SETUP + N (N = 1..=5).
 const CMD_SAVE_SETUP: u32 = 1100;
 /// Restore setup slot N = CMD_RESTORE_SETUP + N.
@@ -140,7 +148,7 @@ thread_local! {
     /// Registered "TaskbarCreated" message id (must be readable while `APP` is borrowed).
     static MSG_TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Messages that arrived while busy and must not be lost (msg, wParam); replayed by TIMER_DEFERRED.
-    static DEFERRED: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
+    static DEFERRED: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Put `text` on the clipboard (best effort).
@@ -183,6 +191,32 @@ fn cursor_pos() -> POINT {
     p
 }
 
+/// Visual style of a group's panel (and folder-view settings for portals).
+fn panel_style(g: &wdo_core::model::Group) -> PanelStyle {
+    let m = metrics();
+    let fill = Rgba::from_hex(&g.style.color, g.style.opacity).unwrap_or(Rgba(0.2, 0.2, 0.2, g.style.opacity));
+    let portal = match &g.kind {
+        GroupKind::FolderPortal { path, sort, show_hidden } => Some(PortalConfig {
+            folder: PathBuf::from(path),
+            sort: *sort,
+            show_hidden: *show_hidden,
+            cell: (m.icon_cell.w, m.icon_cell.h),
+            icon_px: 48,
+            padding: m.padding,
+            title_h: m.title_height,
+        }),
+        GroupKind::Icons => None,
+    };
+    PanelStyle {
+        fill,
+        title_fill: lighten(fill, 0.18),
+        title: g.title.clone(),
+        radius: 8.0,
+        title_height: m.title_height,
+        portal,
+    }
+}
+
 fn lighten(c: Rgba, t: f32) -> Rgba {
     Rgba(c.0 + (1.0 - c.0) * t, c.1 + (1.0 - c.1) * t, c.2 + (1.0 - c.2) * t, c.3)
 }
@@ -201,25 +235,11 @@ impl App {
         let m = metrics();
         for rg in &resolved.groups {
             let Some(g) = self.doc.group(rg.id) else { continue };
-            let fill = Rgba::from_hex(&g.style.color, g.style.opacity).unwrap_or(Rgba(0.2, 0.2, 0.2, g.style.opacity));
-            let body_text = match &g.kind {
-                GroupKind::FolderPortal { path, .. } => {
-                    Some(format!("Folder portal\n{path}\n\n(live folder view comes in the next step)"))
-                }
-                GroupKind::Icons => None,
-            };
             let mut rect = rg.rect;
             if rg.collapsed {
                 rect.h = m.title_height;
             }
-            let style = PanelStyle {
-                fill,
-                title_fill: lighten(fill, 0.18),
-                title: g.title.clone(),
-                body_text,
-                radius: 8.0,
-                title_height: m.title_height,
-            };
+            let style = panel_style(g);
             match Panel::create(&self.gfx, &host, rect, &style) {
                 Ok(p) => {
                     self.panels.insert(p.title.0 as isize, (g.id, p, rg.collapsed));
@@ -722,6 +742,14 @@ impl App {
         }
     }
 
+    /// Where tray-created groups go: the middle of the monitor the cursor is on.
+    fn tray_target(&self) -> POINT {
+        let c = cursor_pos();
+        engine::best_monitor(&self.topo, Rect::new(c.x, c.y, 1, 1))
+            .map(|m| POINT { x: m.work_area.x + m.work_area.w / 3, y: m.work_area.y + m.work_area.h / 3 })
+            .unwrap_or(c)
+    }
+
     fn confirm(&self, title: &str, text: &str) -> bool {
         unsafe {
             MessageBoxW(
@@ -743,6 +771,17 @@ impl App {
             items.push(MenuItem::item(CMD_UPDATE_APPLY, l));
             items.push(MenuItem::Separator);
         }
+        let sel_n = self.view().ok().and_then(|v| v.selected().ok()).map(|v| v.len()).unwrap_or(0);
+        let new_label =
+            if sel_n > 0 { format!("New group from {sel_n} selected icons") } else { "New group".to_string() };
+        let group_titles: Vec<String> = self.doc.groups.iter().map(|g| g.title.clone()).collect();
+        items.push(MenuItem::item(CMD_NEW_GROUP, &new_label));
+        items.push(MenuItem::item(CMD_NEW_PORTAL, "New folder view…"));
+        items.push(MenuItem::Submenu {
+            label: "Edit group",
+            items: group_titles.iter().enumerate().map(|(i, t)| MenuItem::item(CMD_EDIT_GROUP + i as u32, t)).collect(),
+        });
+        items.push(MenuItem::Separator);
         let slots = setups::list(&self.store);
         let save_labels: Vec<String> = slots
             .iter()
@@ -827,6 +866,20 @@ impl App {
                 self.arrange_icons(&ids).and_then(|_| self.sync_icons())
             }
             CMD_MCP_TOGGLE => self.toggle_mcp(),
+            CMD_NEW_GROUP => {
+                let c = self.tray_target();
+                self.new_group(c)
+            }
+            CMD_NEW_PORTAL => {
+                let c = self.tray_target();
+                self.new_folder_view(c)
+            }
+            c if (CMD_EDIT_GROUP..CMD_EDIT_GROUP + 1000).contains(&c) => {
+                match self.doc.groups.get((c - CMD_EDIT_GROUP) as usize).map(|g| g.id) {
+                    Some(gid) => self.group_menu(gid, cursor_pos()),
+                    None => Ok(()),
+                }
+            }
             CMD_MCP_COPY => {
                 if let Some(u) = &mcp_url {
                     set_clipboard(u);
@@ -970,8 +1023,9 @@ fn on_mouse_up(hwnd: HWND, pt: POINT) {
     let cls = class_name(hit);
     let root = unsafe { GetAncestor(hit, GA_ROOT) };
     let progman = unsafe { FindWindowW(w!("Progman"), PCWSTR::null()).ok() };
-    let on_desktop =
-        matches!(cls.as_str(), "SysListView32" | "SHELLDLL_DefView" | "WDO.GroupPanel") && Some(root) == progman;
+    let on_desktop = matches!(cls.as_str(), "SysListView32" | "SHELLDLL_DefView" | "WDO.GroupPanel")
+        && Some(root) == progman
+        && !wpanel::is_portal_body(hit);
     if on_desktop {
         PENDING_DROP.with(|c| c.set(Some(Point::new(pt.x, pt.y))));
         unsafe { SetTimer(Some(hwnd), TIMER_SYNC, SYNC_DELAY_MS, None) };
@@ -980,7 +1034,18 @@ fn on_mouse_up(hwnd: HWND, pt: POINT) {
 
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tbc = MSG_TASKBAR_CREATED.with(Cell::get);
+    if let Some(r) = portal::forward_menu_msg(msg, wp, lp) {
+        return r;
+    }
     match msg {
+        mousehook::WM_APP_MOUSE_WHEEL => {
+            wpanel::wheel_at(wpanel::unpack_point(lp), wp.0 as isize as i32);
+            return LRESULT(0);
+        }
+        WM_APP_PORTAL_CHANGED => {
+            wpanel::refresh_portal(HWND(wp.0 as *mut _));
+            return LRESULT(0);
+        }
         WM_APP_TITLE_MOVED => {
             APP.with(|a| {
                 if let Ok(g) = a.try_borrow()
@@ -991,8 +1056,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
             return LRESULT(0);
         }
-        WM_APP_RESIZE_BEGIN => {
-            DEFERRED.with(|d| d.borrow_mut().push((msg, wp.0)));
+        WM_APP_RESIZE_BEGIN | WM_APP_GROUP_MENU | WM_APP_TITLE_RENAME => {
+            DEFERRED.with(|d| d.borrow_mut().push((msg, wp.0, lp.0)));
             unsafe { SetTimer(Some(hwnd), TIMER_DEFERRED, 1, None) };
             return LRESULT(0);
         }
@@ -1012,10 +1077,22 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let _ = KillTimer(Some(hwnd), wp.0);
             }
             with_app_or_retry(hwnd, TIMER_DEFERRED, |app| {
-                let queue: Vec<(u32, usize)> = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
-                for (m, w) in queue {
-                    if m == WM_APP_RESIZE_BEGIN {
-                        app.on_resize_begin(HWND(w as *mut _));
+                let queue: Vec<(u32, usize, isize)> = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+                for (m, w, l) in queue {
+                    let h = HWND(w as *mut _);
+                    match m {
+                        WM_APP_RESIZE_BEGIN => app.on_resize_begin(h),
+                        WM_APP_GROUP_MENU => {
+                            if let Some(gid) = app.gid_for_title(h) {
+                                app.group_menu(gid, wpanel::unpack_point(LPARAM(l)))?;
+                            }
+                        }
+                        WM_APP_TITLE_RENAME => {
+                            if let Some(gid) = app.gid_for_title(h) {
+                                app.rename_group(gid)?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(())

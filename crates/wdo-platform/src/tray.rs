@@ -4,6 +4,9 @@
 //! needed. Re-add the icon after Explorer restarts (`TaskbarCreated`).
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteObject, HBITMAP, HGDIOBJ,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE,
@@ -15,6 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
     TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_USER,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    MENUITEMINFOW, MIIM_BITMAP, SetMenuItemInfoW, TPM_LEFTALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+};
 use windows_core::{HSTRING, PCWSTR};
 
 /// Callback message the tray sends to the owner window.
@@ -25,8 +31,23 @@ const TRAY_UID: u32 = 1;
 
 /// A popup menu entry.
 pub enum MenuItem<'a> {
-    Item { id: u32, label: &'a str, enabled: bool, checked: bool },
-    Submenu { label: &'a str, items: Vec<MenuItem<'a>> },
+    Item {
+        id: u32,
+        label: &'a str,
+        enabled: bool,
+        checked: bool,
+    },
+    Submenu {
+        label: &'a str,
+        items: Vec<MenuItem<'a>>,
+    },
+    /// Item with a colour swatch (`rgb` = 0xRRGGBB).
+    Swatch {
+        id: u32,
+        label: &'a str,
+        rgb: u32,
+        checked: bool,
+    },
     Separator,
 }
 
@@ -189,7 +210,39 @@ pub fn anchor(wparam: WPARAM) -> POINT {
     POINT { x: (wparam.0 & 0xFFFF) as u16 as i16 as i32, y: ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32 }
 }
 
-fn build_menu(items: &[MenuItem<'_>]) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
+/// 32-bpp swatch bitmap for menus (premultiplied, opaque, thin dark border).
+fn swatch_bitmap(rgb: u32) -> Option<HBITMAP> {
+    let n = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: n,
+                biHeight: -n,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (n * n) as usize);
+        for y in 0..n {
+            for x in 0..n {
+                let edge = x == 0 || y == 0 || x == n - 1 || y == n - 1;
+                px[(y * n + x) as usize] = if edge { 0xFF40_4040 } else { 0xFF00_0000 | (rgb & 0xFF_FFFF) };
+            }
+        }
+        Some(bmp)
+    }
+}
+
+fn build_menu(
+    items: &[MenuItem<'_>],
+    bitmaps: &mut Vec<HBITMAP>,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         for item in items {
@@ -204,7 +257,22 @@ fn build_menu(items: &[MenuItem<'_>]) -> Option<windows::Win32::UI::WindowsAndMe
                     }
                     AppendMenuW(menu, flags, *id as usize, &HSTRING::from(*label))
                 }
-                MenuItem::Submenu { label, items } => match build_menu(items) {
+                MenuItem::Swatch { id, label, rgb, checked } => {
+                    let flags = if *checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let r = AppendMenuW(menu, flags, *id as usize, &HSTRING::from(*label));
+                    if let Some(b) = swatch_bitmap(*rgb) {
+                        let mii = MENUITEMINFOW {
+                            cbSize: size_of::<MENUITEMINFOW>() as u32,
+                            fMask: MIIM_BITMAP,
+                            hbmpItem: b,
+                            ..Default::default()
+                        };
+                        let _ = SetMenuItemInfoW(menu, *id, false, &mii);
+                        bitmaps.push(b);
+                    }
+                    r
+                }
+                MenuItem::Submenu { label, items } => match build_menu(items, bitmaps) {
                     Some(sub) => AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, &HSTRING::from(*label)),
                     None => Ok(()),
                 },
@@ -216,9 +284,20 @@ fn build_menu(items: &[MenuItem<'_>]) -> Option<windows::Win32::UI::WindowsAndMe
 }
 
 /// Show a popup menu at `at` (or the cursor) and return the chosen command id (0 = dismissed).
+/// Anchored above-left of the point (tray style).
 pub fn show_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 {
+    popup(owner, at, items, TPM_RIGHTALIGN | TPM_BOTTOMALIGN)
+}
+
+/// Context menu with its top-left corner at `at` (or the cursor).
+pub fn show_context_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 {
+    popup(owner, at, items, TPM_LEFTALIGN | TPM_TOPALIGN)
+}
+
+fn popup(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>], align: TRACK_POPUP_MENU_FLAGS) -> u32 {
     unsafe {
-        let Some(menu) = build_menu(items) else { return 0 };
+        let mut bitmaps = Vec::new();
+        let Some(menu) = build_menu(items, &mut bitmaps) else { return 0 };
         let pt = at.unwrap_or_else(|| {
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
@@ -226,17 +305,13 @@ pub fn show_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 
         });
         // Required so the menu closes when the user clicks elsewhere (KB135788).
         let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
-            pt.x,
-            pt.y,
-            None,
-            owner,
-            None,
-        );
+        let cmd =
+            TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | align, pt.x, pt.y, None, owner, None);
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        for b in bitmaps {
+            let _ = DeleteObject(HGDIOBJ(b.0));
+        }
         cmd.0 as u32
     }
 }

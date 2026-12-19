@@ -103,6 +103,25 @@ impl DesktopView {
         }
     }
 
+    /// Parsing names of the icons currently selected on the desktop.
+    pub fn selected(&self) -> crate::Result<Vec<String>> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut i = -1;
+            loop {
+                match self.view.GetSelectedItem(i + 1) {
+                    Ok(n) if n >= 0 && n > i => {
+                        let item: IShellItem = self.view.GetItem(n)?;
+                        out.push(take_pwstr(item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?));
+                        i = n;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Number of items in the desktop view (cheap; used to detect added/removed files).
     pub fn item_count(&self) -> crate::Result<i32> {
         unsafe { self.view.ItemCount(SVGIO_ALLVIEW) }

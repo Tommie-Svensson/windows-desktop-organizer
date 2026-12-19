@@ -200,6 +200,31 @@ pub fn find_free_rect(bounds: Rect, size: Size, others: &[Rect]) -> Option<Rect>
     None
 }
 
+/// Free spot of `size` inside `bounds`, not overlapping `others` (with a margin), as close as
+/// possible to `target` (its top-left). Scans in 10 px steps.
+pub fn find_free_rect_near(bounds: Rect, size: Size, others: &[Rect], target: crate::geometry::Point) -> Option<Rect> {
+    let step = 10;
+    let margin = 12;
+    let mut best: Option<(i64, Rect)> = None;
+    let mut y = bounds.y + margin;
+    while y + size.h <= bounds.bottom() - margin / 2 {
+        let mut x = bounds.x + margin;
+        while x + size.w <= bounds.right() - margin / 2 {
+            let r = Rect::new(x, y, size.w, size.h);
+            let grown = Rect::new(r.x - margin, r.y - margin, r.w + 2 * margin, r.h + 2 * margin);
+            if !others.iter().any(|o| o.intersects(&grown)) {
+                let d = ((x - target.x) as i64).pow(2) + ((y - target.y) as i64).pow(2);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, r));
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+    best.map(|(_, r)| r)
+}
+
 /// Current on-screen rects (virtual px) of all placed groups for `topo`.
 fn current_rects(doc: &Document, topo: &Topology, m: &Metrics) -> Vec<(GroupId, Rect)> {
     engine::resolve(doc, topo, m).groups.into_iter().filter(|g| !g.parked).map(|g| (g.id, g.rect)).collect()
@@ -532,6 +557,18 @@ mod tests {
             monitor: Some("PHL".into()),
         }];
         assert!(matches!(apply(&mut doc, &topo, &items, &ops, &m), Err(OpError::Invalid { .. })));
+    }
+
+    #[test]
+    fn free_rect_near_target() {
+        let bounds = Rect::new(0, 0, 1000, 800);
+        let others = [Rect::new(0, 0, 600, 400)];
+        let r =
+            find_free_rect_near(bounds, Size::new(200, 150), &others, crate::geometry::Point::new(100, 100)).unwrap();
+        assert!(!r.intersects(&others[0]));
+        assert!(r.x >= 612 || r.y >= 412, "{r:?}");
+        assert!(r.x < 700 && r.y < 150 || r.y < 450 && r.x < 150, "should be close to the target: {r:?}");
+        assert!(find_free_rect_near(bounds, Size::new(2000, 10), &[], crate::geometry::Point::new(0, 0)).is_none());
     }
 
     #[test]

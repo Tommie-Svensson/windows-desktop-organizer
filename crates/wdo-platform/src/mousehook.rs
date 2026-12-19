@@ -9,15 +9,34 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, MSG, MSLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_LBUTTONUP,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_LBUTTONUP, WM_MOUSEWHEEL,
 };
 
 /// Posted to the target window after a left-button release anywhere. wParam = x, lParam = y (screen px).
 pub const WM_APP_MOUSE_UP: u32 = WM_APP + 20;
+/// Posted for every mouse-wheel notch. wParam = delta (signed), lParam = x | y << 16 (signed 16-bit).
+pub const WM_APP_MOUSE_WHEEL: u32 = WM_APP + 21;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wp.0 as u32 == WM_MOUSEWHEEL {
+        // SAFETY: for WH_MOUSE_LL lParam points to an MSLLHOOKSTRUCT.
+        let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        let target = TARGET.load(Ordering::Relaxed);
+        if target != 0 {
+            let delta = (info.mouseData >> 16) as u16 as i16 as isize;
+            let packed = (info.pt.x as i16 as u16 as u32) | ((info.pt.y as i16 as u16 as u32) << 16);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut _)),
+                    WM_APP_MOUSE_WHEEL,
+                    WPARAM(delta as usize),
+                    LPARAM(packed as isize),
+                );
+            }
+        }
+    }
     if code == HC_ACTION as i32 && wp.0 as u32 == WM_LBUTTONUP {
         // SAFETY: for WH_MOUSE_LL lParam points to an MSLLHOOKSTRUCT.
         let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };

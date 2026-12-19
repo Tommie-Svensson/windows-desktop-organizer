@@ -1,0 +1,545 @@
+//! Live folder view ("folder portal") shown inside a group body.
+//!
+//! * Lists the folder (sorted, hidden files optional), draws a grid of shell icons / thumbnails
+//!   with wrapped labels, scrolls with the mouse wheel.
+//! * Double-click opens an item (default verb), right-click shows the real Explorer context menu
+//!   (`IContextMenu`, incl. "Open with" / "Send to" submenus via `IContextMenu3`), dragging an
+//!   item out starts a shell drag-and-drop (copy/move/link like Explorer).
+//! * A watcher thread (`FindFirstChangeNotificationW`) posts [`WM_APP_PORTAL_CHANGED`] to the main
+//!   window when the folder changes; the main window then calls [`crate::panel::refresh_portal`].
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HGDIOBJ,
+    ReleaseDC,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+};
+use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, BHID_SFUIObject, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+    IContextMenu, IContextMenu3, IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SHDoDragDrop, SIIGBF,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR,
+};
+use windows_core::{HSTRING, PCSTR, PCWSTR};
+
+use wdo_core::model::PortalSort;
+
+use crate::render::{CompositionSurface, PortalCell, Rgba};
+
+/// Posted by a folder watcher to the main window. `wParam` = portal body HWND.
+pub const WM_APP_PORTAL_CHANGED: u32 = WM_APP + 31;
+const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
+/// Hard cap so a huge folder can't stall the UI thread.
+const MAX_ENTRIES: usize = 3000;
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "gif", "bmp", "webp", "heic", "tif", "tiff", "ico", "svg"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PortalConfig {
+    pub folder: PathBuf,
+    pub sort: PortalSort,
+    pub show_hidden: bool,
+    /// Grid cell (px), icon size (px), padding and title height — the desktop's metrics.
+    pub cell: (i32, i32),
+    pub icon_px: i32,
+    pub padding: i32,
+    pub title_h: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub label: String,
+    pub is_dir: bool,
+    pub modified: SystemTime,
+    pub size: u64,
+}
+
+/// Read and sort a folder.
+pub fn list_folder(cfg: &PortalConfig) -> Result<Vec<Entry>, String> {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    let rd = std::fs::read_dir(&cfg.folder).map_err(|e| format!("{}: {e}", cfg.folder.display()))?;
+    let mut v = Vec::new();
+    for de in rd.flatten() {
+        let Ok(md) = de.metadata() else { continue };
+        let attrs = md.file_attributes();
+        let name = de.file_name().to_string_lossy().to_string();
+        if !cfg.show_hidden && (attrs & (HIDDEN | SYSTEM) != 0 || name.eq_ignore_ascii_case("desktop.ini")) {
+            continue;
+        }
+        let label = match Path::new(&name).extension().and_then(|e| e.to_str()) {
+            Some(e) if e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url") => {
+                name[..name.len() - e.len() - 1].to_string()
+            }
+            _ => name,
+        };
+        v.push(Entry {
+            path: de.path(),
+            label,
+            is_dir: md.is_dir(),
+            modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            size: md.len(),
+        });
+        if v.len() >= MAX_ENTRIES {
+            break;
+        }
+    }
+    sort_entries(&mut v, cfg.sort);
+    Ok(v)
+}
+
+pub fn sort_entries(v: &mut [Entry], sort: PortalSort) {
+    let ext = |e: &Entry| e.path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match sort {
+        PortalSort::Name => v.sort_by_key(|e| (!e.is_dir, e.label.to_lowercase())),
+        PortalSort::Modified => v.sort_by_key(|e| std::cmp::Reverse(e.modified)),
+        PortalSort::Type => v.sort_by_key(|e| (!e.is_dir, ext(e), e.label.to_lowercase())),
+        PortalSort::Size => v.sort_by_key(|e| (!e.is_dir, std::cmp::Reverse(e.size))),
+    }
+}
+
+/// Shell icon or thumbnail as premultiplied BGRA.
+fn shell_image(path: &Path, px: i32) -> Option<(u32, u32, Vec<u8>)> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut flags: SIIGBF = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
+    if !IMAGE_EXTS.contains(&ext.as_str()) {
+        flags |= SIIGBF_ICONONLY;
+    }
+    unsafe {
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let hbmp = f.GetImage(SIZE { cx: px, cy: px }, flags).ok()?;
+        let mut bm = BITMAP::default();
+        let ok = GetObjectW(HGDIOBJ(hbmp.0), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+        let mut out = None;
+        if ok != 0 && w > 0 && h > 0 {
+            let mut bi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            let dc = GetDC(None);
+            let lines = GetDIBits(dc, hbmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            ReleaseDC(None, dc);
+            if lines > 0 {
+                fix_alpha(&mut buf);
+                out = Some((w as u32, h as u32, buf));
+            }
+        }
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        out
+    }
+}
+
+/// Shell bitmaps come either without alpha (all 0), straight or premultiplied; D2D needs premultiplied.
+fn fix_alpha(bgra: &mut [u8]) {
+    let (px, _) = bgra.as_chunks_mut::<4>();
+    if px.iter().all(|p| p[3] == 0) {
+        px.iter_mut().for_each(|p| p[3] = 255);
+        return;
+    }
+    let straight = px.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+    if straight {
+        for p in px.iter_mut() {
+            let a = p[3] as u32;
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Background thread that posts `WM_APP_PORTAL_CHANGED` when the folder changes (debounced).
+pub struct FolderWatcher {
+    stop: isize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FolderWatcher {
+    pub fn start(folder: &Path, notify: HWND, body: HWND) -> Option<FolderWatcher> {
+        let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()).ok()? };
+        let change = unsafe {
+            FindFirstChangeNotificationW(
+                &HSTRING::from(folder.as_os_str()),
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+            .ok()?
+        };
+        let (stop_i, change_i, notify_i, body_i) =
+            (stop.0 as isize, change.0 as isize, notify.0 as isize, body.0 as isize);
+        let thread = std::thread::Builder::new()
+            .name("folder-watch".into())
+            .spawn(move || {
+                let (stop, change) = (HANDLE(stop_i as *mut _), HANDLE(change_i as *mut _));
+                loop {
+                    let r = unsafe { WaitForMultipleObjects(&[stop, change], false, INFINITE) };
+                    if r.0 != 1 {
+                        break; // stop event or error
+                    }
+                    // Debounce: keep swallowing changes until the folder is quiet for 300 ms.
+                    loop {
+                        if unsafe { FindNextChangeNotification(change) }.is_err() {
+                            break;
+                        }
+                        let r = unsafe { WaitForMultipleObjects(&[stop, change], false, 300) };
+                        if r.0 == 0 {
+                            unsafe {
+                                let _ = FindCloseChangeNotification(change);
+                            }
+                            return;
+                        }
+                        if r.0 != 1 {
+                            break; // timeout: quiet
+                        }
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(notify_i as *mut _)),
+                            WM_APP_PORTAL_CHANGED,
+                            WPARAM(body_i as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                unsafe {
+                    let _ = FindCloseChangeNotification(change);
+                }
+            })
+            .ok()?;
+        Some(FolderWatcher { stop: stop_i, thread: Some(thread) })
+    }
+}
+
+impl Drop for FolderWatcher {
+    fn drop(&mut self) {
+        let stop = HANDLE(self.stop as *mut _);
+        unsafe {
+            let _ = SetEvent(stop);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(stop);
+        }
+    }
+}
+
+/// State of one folder view.
+pub struct PortalView {
+    pub cfg: PortalConfig,
+    entries: Vec<Entry>,
+    error: Option<String>,
+    icons: HashMap<PathBuf, (SystemTime, Option<ID2D1Bitmap1>)>,
+    pub scroll: i32,
+    pub hover: Option<usize>,
+    pub selected: Option<usize>,
+    /// Button pressed on an item at this client point (drag detection).
+    pub press: Option<(POINT, usize)>,
+    pub tracking_leave: bool,
+    watcher: Option<FolderWatcher>,
+}
+
+impl PortalView {
+    pub fn new(cfg: PortalConfig) -> Self {
+        let mut v = PortalView {
+            cfg,
+            entries: Vec::new(),
+            error: None,
+            icons: HashMap::new(),
+            scroll: 0,
+            hover: None,
+            selected: None,
+            press: None,
+            tracking_leave: false,
+            watcher: None,
+        };
+        v.reload();
+        v
+    }
+
+    pub fn start_watching(&mut self, notify: HWND, body: HWND) {
+        self.watcher = FolderWatcher::start(&self.cfg.folder, notify, body);
+        if self.watcher.is_none() {
+            tracing::warn!(folder = %self.cfg.folder.display(), "cannot watch folder for changes");
+        }
+    }
+
+    /// Re-read the folder, keeping the selection (by path) and dropping stale icons.
+    pub fn reload(&mut self) {
+        let sel = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
+        match list_folder(&self.cfg) {
+            Ok(v) => {
+                self.entries = v;
+                self.error = None;
+            }
+            Err(e) => {
+                self.entries.clear();
+                self.error = Some(e);
+            }
+        }
+        self.selected = sel.and_then(|p| self.entries.iter().position(|e| e.path == p));
+        self.hover = None;
+        let live: std::collections::HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+        self.icons.retain(|p, _| live.contains(p));
+    }
+
+    pub fn entry(&self, i: usize) -> Option<&Entry> {
+        self.entries.get(i)
+    }
+
+    fn grid(&self, w: i32) -> (i32, i32) {
+        let (cw, _) = self.cfg.cell;
+        let cols = ((w - 2 * self.cfg.padding) / cw).max(1);
+        let x0 = (w - cols * cw) / 2;
+        (cols, x0)
+    }
+
+    fn content_height(&self, w: i32) -> i32 {
+        let (cols, _) = self.grid(w);
+        let rows = (self.entries.len() as i32 + cols - 1) / cols;
+        rows * self.cfg.cell.1 + self.cfg.padding
+    }
+
+    fn view_height(&self, h: i32) -> i32 {
+        (h - self.cfg.title_h - self.cfg.padding / 2).max(1)
+    }
+
+    pub fn clamp_scroll(&mut self, w: i32, h: i32) {
+        let max = (self.content_height(w) - self.view_height(h)).max(0);
+        self.scroll = self.scroll.clamp(0, max);
+    }
+
+    /// Scroll by wheel `delta` (120 per notch). Returns true if the position changed.
+    pub fn wheel(&mut self, delta: i32, w: i32, h: i32) -> bool {
+        let before = self.scroll;
+        self.scroll -= delta * self.cfg.cell.1 / 120;
+        self.clamp_scroll(w, h);
+        before != self.scroll
+    }
+
+    fn cell_origin(&self, i: usize, w: i32) -> (i32, i32) {
+        let (cols, x0) = self.grid(w);
+        let (cw, ch) = self.cfg.cell;
+        let (c, r) = (i as i32 % cols, i as i32 / cols);
+        (x0 + c * cw, self.cfg.title_h + self.cfg.padding / 2 + r * ch - self.scroll)
+    }
+
+    /// Item under a client point.
+    pub fn hit(&self, pt: POINT, w: i32, h: i32) -> Option<usize> {
+        if pt.y < self.cfg.title_h || pt.y >= h {
+            return None;
+        }
+        let (cols, x0) = self.grid(w);
+        let (cw, ch) = self.cfg.cell;
+        if pt.x < x0 || pt.x >= x0 + cols * cw {
+            return None;
+        }
+        let c = (pt.x - x0) / cw;
+        let y = pt.y - (self.cfg.title_h + self.cfg.padding / 2) + self.scroll;
+        if y < 0 {
+            return None;
+        }
+        let i = (y / ch * cols + c) as usize;
+        (i < self.entries.len()).then_some(i)
+    }
+
+    /// Draw into the body surface (loads icons of visible cells on demand).
+    pub fn draw(&mut self, surf: &CompositionSurface, fill: Rgba, radius: f32) -> crate::Result<()> {
+        let (w, h) = surf.size();
+        let (w, h) = (w as i32, h as i32);
+        self.clamp_scroll(w, h);
+        let (cw, ch) = self.cfg.cell;
+        let visible: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| {
+                let (_, y) = self.cell_origin(i, w);
+                y + ch > self.cfg.title_h && y < h
+            })
+            .collect();
+        for &i in &visible {
+            let e = &self.entries[i];
+            let stale = self.icons.get(&e.path).is_none_or(|(m, _)| *m != e.modified);
+            if stale {
+                let bmp = shell_image(&e.path, self.cfg.icon_px)
+                    .and_then(|(bw, bh, px)| surf.create_bitmap(bw, bh, &px).ok());
+                self.icons.insert(e.path.clone(), (e.modified, bmp));
+            }
+        }
+        let cells: Vec<PortalCell<'_>> = visible
+            .iter()
+            .map(|&i| {
+                let (x, y) = self.cell_origin(i, w);
+                let e = &self.entries[i];
+                PortalCell {
+                    x: x as f32,
+                    y: y as f32,
+                    w: cw as f32,
+                    h: ch as f32,
+                    icon: self.icons.get(&e.path).and_then(|(_, b)| b.as_ref()),
+                    icon_px: self.cfg.icon_px as f32,
+                    label: &e.label,
+                    hover: self.hover == Some(i),
+                    selected: self.selected == Some(i),
+                }
+            })
+            .collect();
+        let message = match (&self.error, self.entries.is_empty()) {
+            (Some(e), _) => Some(format!("Folder not available\n{e}")),
+            (None, true) => Some("This folder is empty".to_string()),
+            _ => None,
+        };
+        let content = self.content_height(w);
+        let view = self.view_height(h);
+        let scrollbar = (content > view).then(|| {
+            let track = (h - self.cfg.title_h - 8) as f32;
+            let th = (track * view as f32 / content as f32).max(24.0);
+            let top = self.cfg.title_h as f32 + 4.0 + (track - th) * self.scroll as f32 / (content - view) as f32;
+            (top, th)
+        });
+        surf.draw_portal(fill, radius, self.cfg.title_h as f32, &cells, message.as_deref(), scrollbar)
+    }
+}
+
+/// Open an item with its default verb.
+pub fn open_item(path: &Path) {
+    let dir = path.parent().map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
+    unsafe {
+        ShellExecuteW(None, PCWSTR::null(), &HSTRING::from(path.as_os_str()), PCWSTR::null(), &dir, SW_SHOWNORMAL);
+    }
+}
+
+/// Open a folder in Explorer.
+pub fn open_folder(path: &Path) {
+    unsafe {
+        ShellExecuteW(
+            None,
+            windows_core::w!("open"),
+            &HSTRING::from(path.as_os_str()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+thread_local! {
+    /// Context menu being shown (owner-drawn submenus need message forwarding).
+    static CURRENT_CM: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
+}
+
+/// Forward menu messages to an active shell context menu. Call first in the owner's wndproc.
+pub fn forward_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if !matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        return None;
+    }
+    CURRENT_CM.with(|c| {
+        let cm = c.borrow().clone()?;
+        let mut r = LRESULT(0);
+        unsafe { cm.HandleMenuMsg2(msg, wp, lp, Some(&mut r)) }.ok()?;
+        Some(r)
+    })
+}
+
+/// Show Explorer's context menu for `path` at screen point `at`, owned by `owner`.
+pub fn shell_context_menu(owner: HWND, path: &Path, at: POINT) -> crate::Result<()> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+        let cm: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
+        let menu = CreatePopupMenu()?;
+        const FIRST: u32 = 1;
+        cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, CMF_NORMAL).ok()?;
+        CURRENT_CM.with(|c| *c.borrow_mut() = windows_core::Interface::cast::<IContextMenu3>(&cm).ok());
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, owner, None).0 as u32;
+        CURRENT_CM.with(|c| *c.borrow_mut() = None);
+        if cmd >= FIRST {
+            let verb = (cmd - FIRST) as usize;
+            let dir = path.parent().map(|d| HSTRING::from(d.as_os_str())).unwrap_or_default();
+            let info = CMINVOKECOMMANDINFOEX {
+                cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+                fMask: CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE,
+                hwnd: owner,
+                lpVerb: PCSTR(verb as *const u8),
+                lpVerbW: PCWSTR(verb as *const u16),
+                lpDirectoryW: PCWSTR(dir.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ptInvoke: at,
+                ..Default::default()
+            };
+            let r = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
+            if let Err(e) = r {
+                tracing::warn!(error = %e, "context menu command failed");
+            }
+        }
+        let _ = DestroyMenu(menu);
+    }
+    Ok(())
+}
+
+/// Start a shell drag-and-drop of `path` (modal until dropped).
+pub fn drag_out(source: HWND, path: &Path) -> crate::Result<()> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+        let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+        let _ = SHDoDragDrop(Some(source), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorting_and_alpha() {
+        let t = |s: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s);
+        let e = |n: &str, d: bool, m: u64, sz: u64| Entry {
+            path: PathBuf::from(n),
+            label: n.into(),
+            is_dir: d,
+            modified: t(m),
+            size: sz,
+        };
+        let mut v = vec![e("b.txt", false, 5, 10), e("A", true, 1, 0), e("c.png", false, 9, 99)];
+        sort_entries(&mut v, PortalSort::Name);
+        assert_eq!(v.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["A", "b.txt", "c.png"]);
+        sort_entries(&mut v, PortalSort::Modified);
+        assert_eq!(v[0].label, "c.png");
+        sort_entries(&mut v, PortalSort::Size);
+        assert_eq!(v[1].label, "c.png");
+        let mut px = vec![200, 100, 50, 128, 0, 0, 0, 0];
+        fix_alpha(&mut px);
+        assert_eq!(&px[..4], &[100, 50, 25, 128]);
+        let mut opaque = vec![1, 2, 3, 0];
+        fix_alpha(&mut opaque);
+        assert_eq!(opaque[3], 255);
+    }
+}

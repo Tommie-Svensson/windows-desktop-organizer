@@ -19,7 +19,8 @@
 - [x] One shared D3D/D2D/DirectComposition device for all panels (~190 MB → ~60 MB)
 - [x] Start with Windows (tray toggle; enabled on first run of the installed app; removed on uninstall)
 - [x] Move (title drag) and resize (edges + corner grip) with no-overlap / work-area constraints
-- [ ] Group panels in the UI: create/rename/delete, colour/opacity, collapse (possible via MCP already)
+- [x] Group panels in the UI: create (from selection) / rename / recolour / opacity / default group / delete (with undo)
+- [ ] Collapse (roll-up) groups
 - [x] Drag icons into / out of / between groups and re-order inside a group (mouse-release detection + position reconciliation); new desktop files go to the default group; icons moved by Windows/installers snap back; drops on a portal bounce back
 - [~] Apply layout on startup and on topology change (debounced rebuild done; real hot-plug/Sunshine test pending); capture changes per topology
 - [ ] Named layouts and backups UI (restore with preview)
@@ -40,3 +41,7 @@
 ## 0.2 additions
 - [x] Five saved setups in the tray (save/restore, confirmation, pre-restore backup, undo)
 - [x] MCP server toggle (streamable HTTP, loopback) with layout ops, dry-run, validation, backups, undo — docs/mcp.md
+
+## 0.3 additions
+- [x] Live folder views: shell icons + thumbnails, watcher, wheel scroll, open, Explorer context menu, drag out, sort, hidden files
+- [ ] Folder views: drop files in, navigate into subfolders, keyboard

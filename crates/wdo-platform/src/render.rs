@@ -7,14 +7,15 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
-    ID2D1Factory1,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -26,7 +27,9 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -75,6 +78,8 @@ pub struct GraphicsDevice {
     text: IDWriteTextFormat,
     title_fmt: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    /// Icon labels: centred, wrapping, ellipsis when it does not fit.
+    label: IDWriteTextFormat,
 }
 
 impl GraphicsDevice {
@@ -119,7 +124,20 @@ impl GraphicsDevice {
             title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let small = fmt(DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
             small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            Ok(Rc::new(Self { _d3d: d3d, dxgi, factory, d2d, dcomp, text, title_fmt, small }))
+            let label = fmt(DWRITE_FONT_WEIGHT_NORMAL, 12.5)?;
+            label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            label.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            label.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            let sign = dw.CreateEllipsisTrimmingSign(&label)?;
+            label.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                },
+                &sign,
+            )?;
+            Ok(Rc::new(Self { _d3d: d3d, dxgi, factory, d2d, dcomp, text, title_fmt, small, label }))
         }
     }
 
@@ -356,4 +374,157 @@ impl CompositionSurface {
         }
         Ok(())
     }
+
+    /// Create a GPU bitmap from premultiplied BGRA pixels (usable on every surface of the device).
+    pub fn create_bitmap(&self, width: u32, height: u32, bgra: &[u8]) -> crate::Result<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: ManuallyDrop::new(None),
+        };
+        unsafe {
+            self.dc.CreateBitmap(D2D_SIZE_U { width, height }, Some(bgra.as_ptr() as *const _), width * 4, &props)
+        }
+    }
+
+    /// Folder view: body background plus a grid of icon cells (clipped below the title strip),
+    /// an optional centred message and an optional scrollbar thumb `(top, height)`.
+    pub fn draw_portal(
+        &self,
+        fill: Rgba,
+        radius: f32,
+        top: f32,
+        cells: &[PortalCell<'_>],
+        message: Option<&str>,
+        scrollbar: Option<(f32, f32)>,
+    ) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let body = self.dc.CreateSolidColorBrush(&fill.d2d(), None)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &body);
+            let edge = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, None)?;
+            self.dc.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F { left: 1.0, top, right: w - 1.0, bottom: h - 3.0 },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            let white = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.97 }, None)?;
+            let shadow = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.6 }, None)?;
+            let hover = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 }, None)?;
+            let sel = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.55, g: 0.8, b: 1.0, a: 0.35 }, None)?;
+            for c in cells {
+                let cell = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: c.x + 2.0,
+                        top: c.y + 2.0,
+                        right: c.x + c.w - 2.0,
+                        bottom: c.y + c.h - 2.0,
+                    },
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                };
+                if c.selected {
+                    self.dc.FillRoundedRectangle(&cell, &sel);
+                } else if c.hover {
+                    self.dc.FillRoundedRectangle(&cell, &hover);
+                }
+                let ix = c.x + (c.w - c.icon_px) / 2.0;
+                let iy = c.y + 6.0;
+                if let Some(bmp) = c.icon {
+                    let sz = bmp.GetPixelSize();
+                    let scale = (c.icon_px / sz.width.max(1) as f32).min(c.icon_px / sz.height.max(1) as f32);
+                    let (bw, bh) = (sz.width as f32 * scale, sz.height as f32 * scale);
+                    let dst = D2D_RECT_F {
+                        left: ix + (c.icon_px - bw) / 2.0,
+                        top: iy + (c.icon_px - bh) / 2.0,
+                        right: ix + (c.icon_px + bw) / 2.0,
+                        bottom: iy + (c.icon_px + bh) / 2.0,
+                    };
+                    self.dc.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                }
+                let wide: Vec<u16> = c.label.encode_utf16().collect();
+                let ly = iy + c.icon_px + 4.0;
+                let lr = D2D_RECT_F {
+                    left: c.x + 4.0,
+                    top: ly,
+                    right: c.x + c.w - 4.0,
+                    bottom: (c.y + c.h - 2.0).max(ly + 16.0),
+                };
+                let sr = D2D_RECT_F {
+                    left: lr.left + 1.0,
+                    top: lr.top + 1.0,
+                    right: lr.right + 1.0,
+                    bottom: lr.bottom + 1.0,
+                };
+                self.dc.DrawText(
+                    &wide,
+                    &self.dev.label,
+                    &sr,
+                    &shadow,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.dc.DrawText(
+                    &wide,
+                    &self.dev.label,
+                    &lr,
+                    &white,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            if let Some(t) = message {
+                let dim = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.8 }, None)?;
+                let wide: Vec<u16> = t.encode_utf16().collect();
+                let r = D2D_RECT_F { left: 16.0, top: top + 16.0, right: w - 16.0, bottom: h - 16.0 };
+                self.dc.DrawText(
+                    &wide,
+                    &self.dev.small,
+                    &r,
+                    &dim,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.dc.PopAxisAlignedClip();
+            if let Some((t, th)) = scrollbar {
+                let b = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.45 }, None)?;
+                let r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: w - 8.0, top: t, right: w - 4.0, bottom: t + th },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                };
+                self.dc.FillRoundedRectangle(&r, &b);
+            }
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dev.commit()?;
+        }
+        Ok(())
+    }
+}
+
+/// One icon cell of a folder view (surface coordinates).
+pub struct PortalCell<'a> {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub icon: Option<&'a ID2D1Bitmap1>,
+    pub icon_px: f32,
+    pub label: &'a str,
+    pub hover: bool,
+    pub selected: bool,
 }

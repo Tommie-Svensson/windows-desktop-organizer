@@ -11,26 +11,31 @@
 //! `WM_APP_*` messages with their HWND to the main window instead.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::Graphics::Gdi::{MapWindowPoints, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
-    HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostMessageW,
-    RegisterClassExW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_APP, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_SETCURSOR, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, HTCAPTION, HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_APP, WM_CONTEXTMENU,
+    WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
 };
 use windows_core::{PCWSTR, w};
 
 use wdo_core::Rect;
 
 use crate::host::DesktopWindows;
+use crate::portal::{self, PortalConfig, PortalView};
 use crate::render::{CompositionSurface, GraphicsDevice, Rgba};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 
 /// Posted to the main window while a title strip moves. `wParam` = title HWND.
 pub const WM_APP_TITLE_MOVED: u32 = WM_APP + 1;
@@ -39,6 +44,11 @@ pub const WM_APP_TITLE_DROPPED: u32 = WM_APP + 2;
 /// Resize grip pressed. `wParam` = grip HWND. The main window then tracks the cursor until the
 /// mouse button is released.
 pub const WM_APP_RESIZE_BEGIN: u32 = WM_APP + 3;
+/// Right-click on a title strip (or on empty space in a folder view). `wParam` = title HWND,
+/// `lParam` = screen point (x low word, y high word, signed).
+pub const WM_APP_GROUP_MENU: u32 = WM_APP + 6;
+/// Double-click on a title strip. `wParam` = title HWND.
+pub const WM_APP_TITLE_RENAME: u32 = WM_APP + 7;
 
 const ROLE_TITLE: isize = 1;
 const ROLE_BODY: isize = 2;
@@ -51,6 +61,28 @@ pub const EDGE: i32 = 7;
 pub const CORNER: i32 = 18;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// body HWND -> panel state, for the window procedure (folder views handle their own input).
+    static REGISTRY: RefCell<HashMap<isize, Weak<Shared>>> = RefCell::new(HashMap::new());
+}
+
+fn shared_for(body: HWND) -> Option<Rc<Shared>> {
+    REGISTRY.with(|r| r.borrow().get(&(body.0 as isize)).and_then(Weak::upgrade))
+}
+
+pub fn main_window() -> HWND {
+    HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)
+}
+
+fn pack_point(p: POINT) -> LPARAM {
+    LPARAM(((p.x as i16 as u16 as u32) | ((p.y as i16 as u16 as u32) << 16)) as isize)
+}
+
+/// Unpack a point packed by [`WM_APP_GROUP_MENU`].
+pub fn unpack_point(lp: LPARAM) -> POINT {
+    POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 }
+}
 
 /// Which edges a resize grip moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,11 +107,168 @@ pub fn set_main_window(hwnd: HWND) {
 }
 
 fn post_main(msg: u32, hwnd: HWND) {
+    post_main_lp(msg, hwnd, LPARAM(0));
+}
+
+fn post_main_lp(msg: u32, hwnd: HWND, lp: LPARAM) {
     let main = MAIN_HWND.load(Ordering::SeqCst);
     if main != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(main as *mut _)), msg, WPARAM(hwnd.0 as usize), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(main as *mut _)), msg, WPARAM(hwnd.0 as usize), lp);
         }
+    }
+}
+
+fn client_point(lp: LPARAM) -> POINT {
+    POINT { x: (lp.0 & 0xFFFF) as u16 as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32 }
+}
+
+/// Mouse input of a folder-view body. Returns `Some` if handled.
+fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+    let sh = shared_for(hwnd)?;
+    sh.portal.as_ref()?;
+    let (w, h) = sh.size.get();
+    let pt = client_point(lp);
+    let screen = || {
+        let mut p = [pt];
+        unsafe {
+            MapWindowPoints(Some(hwnd), None, &mut p);
+        }
+        p[0]
+    };
+    match msg {
+        WM_MOUSEMOVE => {
+            let (changed, drag) = {
+                let mut pv = sh.portal.as_ref()?.borrow_mut();
+                if !pv.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    pv.tracking_leave = true;
+                }
+                let hov = pv.hit(pt, w, h);
+                let changed = hov != pv.hover;
+                pv.hover = hov;
+                let mut drag = None;
+                if let Some((p0, i)) = pv.press
+                    && ((pt.x - p0.x).abs() > unsafe { GetSystemMetrics(SM_CXDRAG) }
+                        || (pt.y - p0.y).abs() > unsafe { GetSystemMetrics(SM_CYDRAG) })
+                {
+                    pv.press = None;
+                    drag = pv.entry(i).map(|e| e.path.clone());
+                }
+                (changed, drag)
+            };
+            if changed {
+                sh.redraw_body();
+            }
+            if let Some(path) = drag {
+                // Modal shell drag loop; no RefCell borrows are held here.
+                if let Err(e) = portal::drag_out(hwnd, &path) {
+                    tracing::warn!(error = %e, "drag out failed");
+                }
+            }
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            {
+                let mut pv = sh.portal.as_ref()?.borrow_mut();
+                pv.tracking_leave = false;
+                pv.hover = None;
+                pv.press = None;
+            }
+            sh.redraw_body();
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            {
+                let mut pv = sh.portal.as_ref()?.borrow_mut();
+                let i = pv.hit(pt, w, h);
+                pv.selected = i;
+                pv.press = i.map(|i| (pt, i));
+            }
+            sh.redraw_body();
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            sh.portal.as_ref()?.borrow_mut().press = None;
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDBLCLK => {
+            let path = {
+                let pv = sh.portal.as_ref()?.borrow();
+                pv.hit(pt, w, h).and_then(|i| pv.entry(i)).map(|e| e.path.clone())
+            };
+            if let Some(p) = path {
+                portal::open_item(&p);
+            }
+            Some(LRESULT(0))
+        }
+        WM_RBUTTONUP => {
+            let path = {
+                let mut pv = sh.portal.as_ref()?.borrow_mut();
+                let i = pv.hit(pt, w, h);
+                pv.selected = i;
+                i.and_then(|i| pv.entry(i)).map(|e| e.path.clone())
+            };
+            sh.redraw_body();
+            match path {
+                Some(p) => {
+                    if let Err(e) = portal::shell_context_menu(main_window(), &p, screen()) {
+                        tracing::warn!(error = %e, "context menu failed");
+                    }
+                }
+                None => post_main_lp(WM_APP_GROUP_MENU, sh.title, pack_point(screen())),
+            }
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+/// Scroll the folder view under screen point `pt` (if any). Returns true if handled.
+pub fn wheel_at(pt: POINT, delta: i32) -> bool {
+    let target = REGISTRY.with(|r| {
+        r.borrow().values().filter_map(Weak::upgrade).find(|sh| {
+            sh.portal.is_some() && {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(sh.body, &mut rc);
+                }
+                pt.x >= rc.left
+                    && pt.x < rc.right
+                    && pt.y >= rc.top + sh.style.borrow().title_height
+                    && pt.y < rc.bottom
+            }
+        })
+    });
+    let Some(sh) = target else { return false };
+    let (w, h) = sh.size.get();
+    let changed = sh.portal.as_ref().is_some_and(|p| p.borrow_mut().wheel(delta, w, h));
+    if changed {
+        sh.redraw_body();
+    }
+    true
+}
+
+/// True if `hwnd` is the body of a folder view.
+pub fn is_portal_body(hwnd: HWND) -> bool {
+    shared_for(hwnd).is_some_and(|s| s.portal.is_some())
+}
+
+/// Re-read a folder view after its watcher reported a change. `body` from `WM_APP_PORTAL_CHANGED`.
+pub fn refresh_portal(body: HWND) {
+    if let Some(sh) = shared_for(body)
+        && let Some(p) = &sh.portal
+    {
+        p.borrow_mut().reload();
+        sh.redraw_body();
     }
 }
 
@@ -88,6 +277,21 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     let is_grip = matches!(role, ROLE_GRIP_RIGHT | ROLE_GRIP_BOTTOM | ROLE_GRIP_CORNER);
     match msg {
         WM_NCHITTEST if role == ROLE_TITLE => return LRESULT(HTCAPTION as isize),
+        WM_NCLBUTTONDBLCLK if role == ROLE_TITLE => {
+            // Also prevents DefWindowProc from "maximizing" the child on a caption double-click.
+            post_main(WM_APP_TITLE_RENAME, hwnd);
+            return LRESULT(0);
+        }
+        WM_NCRBUTTONUP if role == ROLE_TITLE => {
+            post_main_lp(WM_APP_GROUP_MENU, hwnd, lp); // lParam already holds screen coordinates
+            return LRESULT(0);
+        }
+        WM_NCRBUTTONDOWN | WM_CONTEXTMENU if role == ROLE_TITLE => return LRESULT(0),
+        _ if role == ROLE_BODY => {
+            if let Some(r) = portal_input(hwnd, msg, lp) {
+                return r;
+            }
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_WINDOWPOSCHANGED if role == ROLE_TITLE => {
             // SAFETY: lParam of WM_WINDOWPOSCHANGED points at a WINDOWPOS.
@@ -126,6 +330,7 @@ fn register() -> crate::Result<()> {
         let hinst = GetModuleHandleW(None)?;
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(panel_proc),
             hInstance: hinst.into(),
             lpszClassName: CLASS,
@@ -141,9 +346,50 @@ pub struct PanelStyle {
     pub fill: Rgba,
     pub title_fill: Rgba,
     pub title: String,
-    pub body_text: Option<String>,
     pub radius: f32,
     pub title_height: i32,
+    /// `Some` = live folder view in the body (the body then sits above the icons and takes input).
+    pub portal: Option<PortalConfig>,
+}
+
+/// State shared with the window procedure.
+struct Shared {
+    title: HWND,
+    body: HWND,
+    size: Cell<(i32, i32)>,
+    style: RefCell<PanelStyle>,
+    surfaces: RefCell<Surfaces>,
+    portal: Option<RefCell<PortalView>>,
+}
+
+impl Shared {
+    fn redraw_body(&self) {
+        let Ok(s) = self.surfaces.try_borrow() else { return };
+        let style = self.style.borrow();
+        let r = match &self.portal {
+            Some(p) => match p.try_borrow_mut() {
+                Ok(mut pv) => pv.draw(&s.body, style.fill, style.radius),
+                Err(_) => Ok(()),
+            },
+            None => s.body.draw_body(style.fill, style.radius, None),
+        };
+        if let Err(e) = r {
+            tracing::warn!(error = %e, "drawing panel body failed");
+        }
+    }
+
+    fn redraw_all(&self) -> crate::Result<()> {
+        {
+            let s = self.surfaces.borrow();
+            let style = self.style.borrow();
+            s.title.draw_title(style.title_fill, &style.title, style.radius)?;
+            s.right.fill(INVISIBLE)?;
+            s.bottom.fill(INVISIBLE)?;
+            s.corner.draw_grip(Rgba(1.0, 1.0, 1.0, 0.75))?;
+        }
+        self.redraw_body();
+        Ok(())
+    }
 }
 
 struct Surfaces {
@@ -159,11 +405,9 @@ pub struct Panel {
     pub body: HWND,
     grips: [HWND; 3],
     progman: HWND,
-    size: Cell<(i32, i32)>,
     /// Last rectangle that was accepted/saved (used to revert invalid moves).
     committed: Cell<Rect>,
-    style: PanelStyle,
-    surfaces: RefCell<Surfaces>,
+    shared: Rc<Shared>,
 }
 
 fn create_child(progman: HWND, role: isize, r: Rect) -> crate::Result<HWND> {
@@ -218,15 +462,6 @@ fn layout(tl: POINT, w: i32, h: i32, th: i32) -> Layout {
 
 const INVISIBLE: Rgba = Rgba(1.0, 1.0, 1.0, 0.01);
 
-fn draw_all(s: &Surfaces, style: &PanelStyle) -> crate::Result<()> {
-    s.body.draw_body(style.fill, style.radius, style.body_text.as_deref())?;
-    s.title.draw_title(style.title_fill, &style.title, style.radius)?;
-    s.right.fill(INVISIBLE)?;
-    s.bottom.fill(INVISIBLE)?;
-    s.corner.draw_grip(Rgba(1.0, 1.0, 1.0, 0.75))?;
-    Ok(())
-}
-
 impl Panel {
     /// Create a panel at `rect` (virtual-screen px). `rect` includes the title strip.
     pub fn create(
@@ -247,7 +482,9 @@ impl Panel {
         let bottom = create_child(host.progman, ROLE_GRIP_BOTTOM, l.bottom)?;
         let corner = create_child(host.progman, ROLE_GRIP_CORNER, l.corner)?;
         unsafe {
-            SetWindowPos(body, Some(host.defview), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+            // Icon groups: body below the icons. Folder views: above them (they take mouse input).
+            let after = if style.portal.is_some() { HWND_TOP } else { host.defview };
+            SetWindowPos(body, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
             for h in [title, right, bottom, corner] {
                 SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
             }
@@ -260,16 +497,28 @@ impl Panel {
             bottom: surf(bottom, l.bottom)?,
             corner: surf(corner, l.corner)?,
         };
-        draw_all(&surfaces, style)?;
+        let portal = style.portal.clone().map(|cfg| {
+            let mut pv = PortalView::new(cfg);
+            pv.start_watching(main_window(), body);
+            RefCell::new(pv)
+        });
+        let shared = Rc::new(Shared {
+            title,
+            body,
+            size: Cell::new((rect.w, rect.h)),
+            style: RefCell::new(style.clone()),
+            surfaces: RefCell::new(surfaces),
+            portal,
+        });
+        REGISTRY.with(|r| r.borrow_mut().insert(body.0 as isize, Rc::downgrade(&shared)));
+        shared.redraw_all()?;
         Ok(Panel {
             title,
             body,
             grips: [right, bottom, corner],
             progman: host.progman,
-            size: Cell::new((rect.w, rect.h)),
             committed: Cell::new(rect),
-            style: style.clone(),
-            surfaces: RefCell::new(surfaces),
+            shared,
         })
     }
 
@@ -279,8 +528,30 @@ impl Panel {
         unsafe {
             let _ = GetWindowRect(self.title, &mut r);
         }
-        let (w, h) = self.size.get();
+        let (w, h) = self.shared.size.get();
         Rect::new(r.left, r.top, w, h)
+    }
+
+    /// Change colours / title / folder-view settings and redraw.
+    pub fn restyle(&self, style: &PanelStyle) -> crate::Result<()> {
+        if let (Some(p), Some(cfg)) = (&self.shared.portal, &style.portal) {
+            let mut pv = p.borrow_mut();
+            if pv.cfg != *cfg {
+                let folder_changed = pv.cfg.folder != cfg.folder;
+                pv.cfg = cfg.clone();
+                pv.scroll = 0;
+                pv.reload();
+                if folder_changed {
+                    pv.start_watching(main_window(), self.body);
+                }
+            }
+        }
+        *self.shared.style.borrow_mut() = style.clone();
+        self.shared.redraw_all()
+    }
+
+    pub fn is_portal(&self) -> bool {
+        self.shared.portal.is_some()
     }
 
     pub fn committed(&self) -> Rect {
@@ -323,8 +594,8 @@ impl Panel {
     /// Move the body and grips under the (dragged) title strip.
     pub fn follow_title(&self) {
         let r = self.rect();
-        let (w, h) = self.size.get();
-        let l = layout(self.client_tl(r.x, r.y), w, h, self.style.title_height);
+        let (w, h) = self.shared.size.get();
+        let l = layout(self.client_tl(r.x, r.y), w, h, self.shared.style.borrow().title_height);
         let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         unsafe {
             let _ = SetWindowPos(self.body, None, l.body.x, l.body.y, 0, 0, flags);
@@ -336,17 +607,19 @@ impl Panel {
 
     /// Move and/or resize the whole panel to `r` (virtual-screen px) and redraw.
     pub fn set_rect(&self, r: Rect) -> crate::Result<()> {
-        let (w, h) = self.size.get();
+        let (w, h) = self.shared.size.get();
         let resized = (w, h) != (r.w, r.h);
-        let l = layout(self.client_tl(r.x, r.y), r.w, r.h, self.style.title_height);
+        let l = layout(self.client_tl(r.x, r.y), r.w, r.h, self.shared.style.borrow().title_height);
         if resized {
-            let mut s = self.surfaces.borrow_mut();
-            s.body.resize(l.body.w as u32, l.body.h as u32)?;
-            s.title.resize(l.title.w as u32, l.title.h as u32)?;
-            s.right.resize(l.right.w as u32, l.right.h as u32)?;
-            s.bottom.resize(l.bottom.w as u32, l.bottom.h as u32)?;
-            draw_all(&s, &self.style)?;
-            self.size.set((r.w, r.h));
+            {
+                let mut s = self.shared.surfaces.borrow_mut();
+                s.body.resize(l.body.w as u32, l.body.h as u32)?;
+                s.title.resize(l.title.w as u32, l.title.h as u32)?;
+                s.right.resize(l.right.w as u32, l.right.h as u32)?;
+                s.bottom.resize(l.bottom.w as u32, l.bottom.h as u32)?;
+            }
+            self.shared.size.set((r.w, r.h));
+            self.shared.redraw_all()?;
         }
         self.place(&l, resized);
         Ok(())
@@ -355,6 +628,7 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        REGISTRY.with(|r| r.borrow_mut().remove(&(self.body.0 as isize)));
         unsafe {
             for h in [self.title, self.body, self.grips[0], self.grips[1], self.grips[2]] {
                 let _ = DestroyWindow(h);

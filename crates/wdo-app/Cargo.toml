@@ -24,6 +24,11 @@ tracing-appender.workspace = true
 directories.workspace = true
 velopack.workspace = true
 serde.workspace = true
+rmcp.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+schemars.workspace = true
 windows.workspace = true
 
 [build-dependencies]

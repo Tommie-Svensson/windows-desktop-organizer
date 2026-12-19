@@ -10,28 +10,35 @@ use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetMessageW,
-    KillTimer, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetCursorPos,
+    GetMessageW, IDYES, KillTimer, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
+    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 use wdo_core::engine::{self, Metrics};
+use wdo_core::model::IconPlacement;
 use wdo_core::store::{Retention, Store};
 use wdo_core::sync::{self as isync, IconObs, PanelArea};
-use wdo_core::{Document, GroupId, GroupKind, Point, Size, Topology};
+use wdo_core::{Document, GroupId, GroupKind, Point, Rect, Size, Topology};
 use wdo_platform::com::ComApartment;
 use wdo_platform::desktop::DesktopView;
 use wdo_platform::host::{DesktopWindows, class_name, find_desktop_windows};
 use wdo_platform::monitors;
-use wdo_platform::panel::{Panel, PanelStyle, WM_APP_TITLE_DROPPED, WM_APP_TITLE_MOVED, set_main_window};
+use wdo_platform::panel::{
+    GripKind, Panel, PanelStyle, WM_APP_RESIZE_BEGIN, WM_APP_TITLE_DROPPED, WM_APP_TITLE_MOVED, set_main_window,
+};
 use wdo_platform::render::{GraphicsDevice, Rgba};
 use wdo_platform::tray::{self, MenuItem, TrayIcon, WM_APP_TRAY};
 use wdo_platform::{autostart, mousehook};
 
+use crate::mcp::{self, McpServer, UiOp, UiRequest, WM_APP_MCP};
 use crate::settings::Settings;
+use crate::setups;
 use crate::update::{self, UpdateState, WM_APP_UPDATE};
+use wdo_core::ops::{self, DesktopItem};
 
 const MAIN_CLASS: PCWSTR = w!("WDO.Main");
 const TIMER_DISPLAY: usize = 1;
@@ -42,6 +49,9 @@ const TIMER_POLL: usize = 5;
 const TIMER_UPDATE: usize = 6;
 const TIMER_TITLE_DROPPED: usize = 7;
 const TIMER_UPDATE_RESULT: usize = 8;
+const TIMER_DEFERRED: usize = 9;
+const TIMER_MCP: usize = 10;
+const TIMER_RESIZE: usize = 11;
 /// Retry delay when a message arrives while the app is busy (COM calls into Explorer pump messages).
 const RETRY_MS: u32 = 150;
 const CMD_ABOUT: u32 = 1001;
@@ -51,6 +61,13 @@ const CMD_UPDATE_CHECK: u32 = 1004;
 const CMD_UPDATE_APPLY: u32 = 1005;
 const CMD_REARRANGE: u32 = 1006;
 const CMD_OPEN_DATA: u32 = 1007;
+const CMD_MCP_TOGGLE: u32 = 1008;
+const CMD_MCP_COPY: u32 = 1009;
+const CMD_UNDO: u32 = 1010;
+/// Save to setup slot N = CMD_SAVE_SETUP + N (N = 1..=5).
+const CMD_SAVE_SETUP: u32 = 1100;
+/// Restore setup slot N = CMD_RESTORE_SETUP + N.
+const CMD_RESTORE_SETUP: u32 = 1200;
 /// Delay after a mouse release on the desktop before reading icon positions (Explorer finishes the drop).
 const SYNC_DELAY_MS: u32 = 400;
 const POLL_MS: u32 = 2000;
@@ -97,6 +114,20 @@ struct App {
     last_count: i32,
     /// A display change is being debounced: don't interpret icon moves meanwhile.
     display_pending: bool,
+    /// Active resize drag.
+    resize: Option<ResizeDrag>,
+    mcp: Option<McpServer>,
+    mcp_rx: Option<std::sync::mpsc::Receiver<UiRequest>>,
+    /// Documents to return to for "undo" (latest last), from AI changes and setup restores.
+    undo: Vec<(String, Document)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResizeDrag {
+    key: isize,
+    kind: GripKind,
+    start_cursor: POINT,
+    start_rect: Rect,
 }
 
 thread_local! {
@@ -108,6 +139,48 @@ thread_local! {
     static TRAY_READD: Cell<bool> = const { Cell::new(false) };
     /// Registered "TaskbarCreated" message id (must be readable while `APP` is borrowed).
     static MSG_TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    /// Messages that arrived while busy and must not be lost (msg, wParam); replayed by TIMER_DEFERRED.
+    static DEFERRED: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Put `text` on the clipboard (best effort).
+fn set_clipboard(text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                let _ = GlobalUnlock(h);
+                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+/// Is the primary (logical left) mouse button held down right now?
+fn primary_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON } else { VK_LBUTTON };
+    (unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000) != 0
+}
+
+fn cursor_pos() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
 }
 
 fn lighten(c: Rgba, t: f32) -> Rgba {
@@ -297,13 +370,367 @@ impl App {
         }
     }
 
+    /// Work area of the monitor holding most of `r`.
+    fn bounds_for(&self, r: Rect) -> Rect {
+        engine::best_monitor(&self.topo, r).map(|m| m.work_area).unwrap_or(r)
+    }
+
+    /// Rectangles of all other visible panels.
+    fn other_rects(&self, key: isize) -> Vec<Rect> {
+        self.panels.iter().filter(|(k, _)| **k != key).map(|(_, (_, p, _))| p.rect()).collect()
+    }
+
     fn on_title_dropped(&mut self, title: HWND) -> Result<()> {
-        let Some((gid, p, collapsed)) = self.panels.get(&(title.0 as isize)) else { return Ok(()) };
-        let (gid, rect, collapsed) = (*gid, p.rect(), *collapsed);
+        let key = title.0 as isize;
+        let Some((gid, p, collapsed)) = self.panels.get(&key) else { return Ok(()) };
+        let (gid, mut rect, collapsed) = (*gid, p.rect(), *collapsed);
+        // Keep groups on-screen (inside the work area) and never overlapping.
+        let bounds = self.bounds_for(rect);
+        rect = rect.clamp_into(&bounds);
+        if !engine::placement_ok(rect, bounds, &self.other_rects(key)) {
+            let back = p.committed();
+            p.set_rect(back)?;
+            tracing::info!("move rejected: groups may not overlap");
+            if let Some(t) = &self.tray {
+                t.notify("Groups can't overlap", "The group was moved back. Drop it on a free area of the desktop.");
+            }
+            return Ok(());
+        }
+        p.set_rect(rect)?;
+        p.set_committed(rect);
         engine::capture_group(&mut self.doc, &self.topo, gid, rect, collapsed);
         self.save("change")?;
         self.arrange_icons(&[gid])?;
         self.sync_icons()
+    }
+
+    fn on_resize_begin(&mut self, grip: HWND) {
+        let found = self.panels.iter().find_map(|(k, (_, p, _))| p.grip_kind(grip).map(|kind| (*k, kind, p.rect())));
+        if let Some((key, kind, start_rect)) = found {
+            tracing::debug!(?kind, "resize begin");
+            self.resize = Some(ResizeDrag { key, kind, start_cursor: cursor_pos(), start_rect });
+            unsafe { SetTimer(Some(self.main), TIMER_RESIZE, 15, None) };
+        }
+    }
+
+    fn resize_candidate(&self, d: &ResizeDrag) -> Rect {
+        let c = cursor_pos();
+        engine::constrain_resize(
+            d.start_rect,
+            d.kind.moves_right(),
+            d.kind.moves_bottom(),
+            c.x - d.start_cursor.x,
+            c.y - d.start_cursor.y,
+            engine::min_panel_size(&metrics()),
+            self.bounds_for(d.start_rect),
+            &self.other_rects(d.key),
+        )
+    }
+
+    fn on_resizing(&mut self) -> Result<()> {
+        let Some(d) = self.resize else { return Ok(()) };
+        let r = self.resize_candidate(&d);
+        if let Some((_, p, _)) = self.panels.get(&d.key) {
+            p.set_rect(r)?;
+        }
+        Ok(())
+    }
+
+    fn on_resize_end(&mut self) -> Result<()> {
+        let Some(d) = self.resize.take() else { return Ok(()) };
+        let r = self.resize_candidate(&d);
+        let Some((gid, p, collapsed)) = self.panels.get(&d.key) else { return Ok(()) };
+        let (gid, collapsed) = (*gid, *collapsed);
+        p.set_rect(r)?;
+        p.set_committed(r);
+        if r == d.start_rect {
+            return Ok(());
+        }
+        tracing::info!(group = %gid, w = r.w, h = r.h, "group resized");
+        engine::capture_group(&mut self.doc, &self.topo, gid, r, collapsed);
+        self.save("change")?;
+        self.arrange_icons(&[gid])?;
+        self.sync_icons()
+    }
+
+    /// Copy of the document with the current positions of loose desktop icons recorded for the
+    /// current monitor setup (so a saved setup restores them too).
+    fn snapshot_with_loose_icons(&mut self) -> Result<Document> {
+        let mut doc = self.doc.clone();
+        let icons = self.view()?.icons()?;
+        let topo = self.topo.clone();
+        let layout = engine::layout_entry(&mut doc, &topo);
+        layout.loose_icons.clear();
+        for i in icons.iter().filter(|i| self.doc.group_of_item(&i.parsing_name).is_none()) {
+            if let Some(m) = engine::best_monitor(&topo, Rect::new(i.pos.x, i.pos.y, 1, 1)) {
+                layout.loose_icons.insert(
+                    i.parsing_name.clone(),
+                    IconPlacement {
+                        monitor: m.key.clone(),
+                        pos: Point::new(i.pos.x - m.bounds.x, i.pos.y - m.bounds.y),
+                        monitor_size: m.bounds.size(),
+                    },
+                );
+            }
+        }
+        Ok(doc)
+    }
+
+    /// Move loose icons to the positions stored for the current monitor setup.
+    fn apply_loose_icons(&mut self) -> Result<()> {
+        let Some(layout) = self.doc.topologies.get(&self.topo.id()) else { return Ok(()) };
+        if layout.loose_icons.is_empty() {
+            return Ok(());
+        }
+        let wanted: Vec<(String, Point)> = layout
+            .loose_icons
+            .iter()
+            .filter(|(name, _)| self.doc.group_of_item(name).is_none())
+            .filter_map(|(name, pl)| {
+                let m = self.topo.monitor(&pl.monitor)?;
+                let x = pl.pos.x * m.bounds.w / pl.monitor_size.w.max(1);
+                let y = pl.pos.y * m.bounds.h / pl.monitor_size.h.max(1);
+                Some((name.to_lowercase(), Point::new(m.bounds.x + x, m.bounds.y + y)))
+            })
+            .collect();
+        let view = self.view()?;
+        let icons = view.icons()?;
+        let moves: Vec<_> = icons
+            .iter()
+            .filter_map(|i| {
+                let key = i.parsing_name.to_lowercase();
+                wanted.iter().find(|(n, _)| *n == key).map(|(_, p)| (i, *p)).filter(|(i, p)| i.pos != *p)
+            })
+            .collect();
+        view.set_positions(&moves)?;
+        Ok(())
+    }
+
+    fn save_setup(&mut self, slot: usize, label: Option<String>) -> Result<setups::SlotMeta> {
+        let doc = self.snapshot_with_loose_icons()?;
+        let meta = setups::save(&self.store, slot, &doc, label)?;
+        tracing::info!(slot, "setup saved");
+        Ok(meta)
+    }
+
+    fn restore_setup(&mut self, slot: usize) -> Result<()> {
+        let doc = setups::load(&self.store, slot)?;
+        let current = self.snapshot_with_loose_icons()?;
+        self.store.backup(&current, "pre-restore")?;
+        self.push_undo(format!("restore of setup {slot}"), current);
+        self.doc = doc;
+        self.save("restore")?;
+        self.rebuild()?;
+        self.apply_loose_icons()?;
+        self.known = None;
+        self.sync_icons()?;
+        tracing::info!(slot, "setup restored");
+        Ok(())
+    }
+
+    fn push_undo(&mut self, what: String, doc: Document) {
+        self.undo.push((what, doc));
+        if self.undo.len() > 20 {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Replace the document (and loose icon positions) with `doc` and redraw everything.
+    fn replace_document(&mut self, doc: Document, reason: &str) -> Result<()> {
+        self.doc = doc;
+        self.save(reason)?;
+        self.rebuild()?;
+        self.apply_loose_icons()?;
+        self.known = None;
+        self.sync_icons()
+    }
+
+    fn undo_last(&mut self) -> Result<String> {
+        let Some((what, doc)) = self.undo.pop() else { anyhow::bail!("nothing to undo") };
+        self.replace_document(doc, "undo")?;
+        tracing::info!(%what, "undone");
+        Ok(what)
+    }
+
+    fn start_mcp(&mut self) -> Result<()> {
+        let (bridge, rx) = mcp::Bridge::new(self.main);
+        let server = McpServer::start(self.settings.mcp_port, bridge)?;
+        tracing::info!(url = %server.url(), "MCP server on");
+        self.mcp = Some(server);
+        self.mcp_rx = Some(rx);
+        Ok(())
+    }
+
+    fn toggle_mcp(&mut self) -> Result<()> {
+        if self.mcp.take().is_some() {
+            self.mcp_rx = None;
+            self.settings.mcp_enabled = false;
+            self.settings.save(&data_dir())?;
+            tracing::info!("MCP server off");
+            if let Some(t) = &self.tray {
+                t.notify("AI access (MCP) turned off", "AI assistants can no longer change the desktop.");
+            }
+            return Ok(());
+        }
+        self.start_mcp()?;
+        self.settings.mcp_enabled = true;
+        self.settings.save(&data_dir())?;
+        let url = self.mcp.as_ref().map(|m| m.url()).unwrap_or_default();
+        set_clipboard(&url);
+        if let Some(t) = &self.tray {
+            t.notify("AI access (MCP) turned on", &format!("{url}\n(copied to the clipboard)"));
+        }
+        Ok(())
+    }
+
+    fn desktop_items(&mut self) -> Result<Vec<DesktopItem>> {
+        Ok(self
+            .view()?
+            .icons()?
+            .into_iter()
+            .map(|i| DesktopItem { display_name: i.display_name, path: i.parsing_name })
+            .collect())
+    }
+
+    fn layout_json(&mut self) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let items = self.desktop_items()?;
+        let name_of = |path: &str| {
+            items
+                .iter()
+                .find(|i| i.path.eq_ignore_ascii_case(path))
+                .map(|i| i.display_name.clone())
+                .unwrap_or_else(|| wdo_core::ItemRef::new(path.to_string()).short_name().to_string())
+        };
+        let rel = |r: Rect, m: &wdo_core::monitor::MonitorDescriptor| json!({"x": r.x - m.bounds.x, "y": r.y - m.bounds.y, "w": r.w, "h": r.h});
+        let monitors: Vec<_> = self
+            .topo
+            .monitors
+            .iter()
+            .map(|m| {
+                json!({
+                    "name": if m.friendly_name.is_empty() { m.gdi_name.clone() } else { m.friendly_name.clone() },
+                    "id": m.key.edid_id().unwrap_or_default(),
+                    "primary": m.primary,
+                    "size": {"w": m.bounds.w, "h": m.bounds.h},
+                    "usable_area": rel(m.work_area, m),
+                    "dpi_scale_percent": m.dpi * 100 / 96,
+                })
+            })
+            .collect();
+        let resolved = engine::resolve(&self.doc, &self.topo, &metrics());
+        let groups: Vec<_> = self
+            .doc
+            .groups
+            .iter()
+            .map(|g| {
+                let rg = resolved.groups.iter().find(|r| r.id == g.id);
+                let mon = rg.and_then(|r| self.topo.monitor(&r.monitor));
+                json!({
+                    "id": g.id.to_string(),
+                    "title": g.title,
+                    "type": match &g.kind { GroupKind::Icons => json!("icons"), GroupKind::FolderPortal { path, .. } => json!({"folder_portal": path}) },
+                    "color": g.style.color,
+                    "opacity": g.style.opacity,
+                    "monitor": mon.map(|m| if m.friendly_name.is_empty() { m.gdi_name.clone() } else { m.friendly_name.clone() }),
+                    "rect": match (rg, mon) { (Some(r), Some(m)) => rel(r.rect, m), _ => json!(null) },
+                    "collapsed": rg.is_some_and(|r| r.collapsed),
+                    "receives_new_files": g.default_for_new_items,
+                    "icons": g.items.iter().map(|i| name_of(&i.0)).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let loose: Vec<_> = items
+            .iter()
+            .filter(|i| self.doc.group_of_item(&i.path).is_none())
+            .map(|i| i.display_name.clone())
+            .collect();
+        let m = metrics();
+        let min = engine::min_panel_size(&m);
+        let setups: Vec<_> = setups::list(&self.store)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| json!({"slot": i + 1, "saved": s.map(|s| s.summary())}))
+            .collect();
+        Ok(json!({
+            "coordinates": "group rects are physical pixels relative to the monitor's top-left corner",
+            "metrics": {"icon_cell": {"w": m.icon_cell.w, "h": m.icon_cell.h}, "title_height": m.title_height,
+                        "padding": m.padding, "min_group": {"w": min.w, "h": min.h}},
+            "monitors": monitors,
+            "groups": groups,
+            "loose_icons": loose,
+            "saved_setups": setups,
+            "undo_available": !self.undo.is_empty(),
+        }))
+    }
+
+    fn handle_mcp(&mut self, op: UiOp) -> Result<serde_json::Value> {
+        use serde_json::json;
+        match op {
+            UiOp::GetLayout => self.layout_json(),
+            UiOp::Apply { ops: changes, dry_run } => {
+                let items = self.desktop_items()?;
+                let mut doc = self.doc.clone();
+                let report = ops::apply(&mut doc, &self.topo, &items, &changes, &metrics())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                if dry_run {
+                    return Ok(
+                        json!({"dry_run": true, "valid": true, "would_apply": report.applied, "warnings": report.warnings}),
+                    );
+                }
+                let before = self.snapshot_with_loose_icons()?;
+                self.store.backup(&before, "pre-ai")?;
+                self.push_undo(format!("AI change ({} edits)", changes.len()), before);
+                tracing::info!(edits = changes.len(), "applying AI changes");
+                self.replace_document(doc, "ai")?;
+                Ok(
+                    json!({"applied": report.applied, "warnings": report.warnings, "undo": "call undo_last_change to revert"}),
+                )
+            }
+            UiOp::ListSetups => Ok(json!(
+                setups::list(&self.store)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, s)| json!({"slot": i + 1, "saved": s}))
+                    .collect::<Vec<_>>()
+            )),
+            UiOp::SaveSetup { slot, label } => {
+                let m = self.save_setup(slot, label)?;
+                Ok(json!({"saved": slot, "summary": m.summary()}))
+            }
+            UiOp::RestoreSetup { slot } => {
+                self.restore_setup(slot)?;
+                Ok(json!({"restored": slot}))
+            }
+            UiOp::Undo => {
+                let what = self.undo_last()?;
+                Ok(json!({"undone": what}))
+            }
+        }
+    }
+
+    fn process_mcp(&mut self) -> Result<()> {
+        loop {
+            let Some(req) = self.mcp_rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { return Ok(()) };
+            let op_name = format!("{:?}", req.op).split([' ', '{']).next().unwrap_or_default().to_string();
+            let res = self.handle_mcp(req.op).map_err(|e| format!("{e:#}"));
+            match &res {
+                Ok(_) => tracing::info!(op = %op_name, "MCP request done"),
+                Err(e) => tracing::warn!(op = %op_name, error = %e, "MCP request failed"),
+            }
+            let _ = req.reply.send(res);
+        }
+    }
+
+    fn confirm(&self, title: &str, text: &str) -> bool {
+        unsafe {
+            MessageBoxW(
+                Some(self.main),
+                &HSTRING::from(text),
+                &HSTRING::from(title),
+                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
+            ) == IDYES
+        }
     }
 
     fn tray_menu(&mut self, anchor: POINT) {
@@ -316,6 +743,57 @@ impl App {
             items.push(MenuItem::item(CMD_UPDATE_APPLY, l));
             items.push(MenuItem::Separator);
         }
+        let slots = setups::list(&self.store);
+        let save_labels: Vec<String> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, m)| match m {
+                Some(m) => format!("Slot {} — replace ({})", i + 1, m.summary()),
+                None => format!("Slot {} — empty", i + 1),
+            })
+            .collect();
+        let restore_labels: Vec<String> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, m)| match m {
+                Some(m) => format!("Slot {} — {}", i + 1, m.summary()),
+                None => format!("Slot {} — empty", i + 1),
+            })
+            .collect();
+        items.push(MenuItem::Submenu {
+            label: "Save current setup",
+            items: save_labels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| MenuItem::item(CMD_SAVE_SETUP + i as u32 + 1, l))
+                .collect(),
+        });
+        items.push(MenuItem::Submenu {
+            label: "Restore setup",
+            items: restore_labels
+                .iter()
+                .enumerate()
+                .map(|(i, l)| MenuItem::Item {
+                    id: CMD_RESTORE_SETUP + i as u32 + 1,
+                    label: l,
+                    enabled: slots[i].is_some(),
+                    checked: false,
+                })
+                .collect(),
+        });
+        let undo_label = self.undo.last().map(|(w, _)| format!("Undo {w}"));
+        items.push(match &undo_label {
+            Some(l) => MenuItem::item(CMD_UNDO, l),
+            None => MenuItem::disabled("Undo"),
+        });
+        items.push(MenuItem::Separator);
+        let mcp_url = self.mcp.as_ref().map(|m| m.url());
+        items.push(MenuItem::check(CMD_MCP_TOGGLE, "AI access (MCP server)", mcp_url.is_some()));
+        let copy_label = mcp_url.as_ref().map(|u| format!("Copy MCP address ({u})"));
+        if let Some(l) = &copy_label {
+            items.push(MenuItem::item(CMD_MCP_COPY, l));
+        }
+        items.push(MenuItem::Separator);
         items.push(MenuItem::item(CMD_REARRANGE, "Re-arrange icons"));
         items.push(MenuItem::item(CMD_OPEN_DATA, "Open data folder"));
         items.push(MenuItem::Separator);
@@ -348,9 +826,49 @@ impl App {
                 let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
                 self.arrange_icons(&ids).and_then(|_| self.sync_icons())
             }
+            CMD_MCP_TOGGLE => self.toggle_mcp(),
+            CMD_MCP_COPY => {
+                if let Some(u) = &mcp_url {
+                    set_clipboard(u);
+                }
+                Ok(())
+            }
+            CMD_UNDO => self.undo_last().map(|w| {
+                if let Some(t) = &self.tray {
+                    t.notify("Undone", &w);
+                }
+            }),
             CMD_OPEN_DATA => {
                 let _ = std::process::Command::new("explorer.exe").arg(data_dir()).spawn();
                 Ok(())
+            }
+            c if c > CMD_SAVE_SETUP && c <= CMD_SAVE_SETUP + setups::SLOTS as u32 => {
+                let slot = (c - CMD_SAVE_SETUP) as usize;
+                let occupied = slots[slot - 1].is_some();
+                if !occupied || self.confirm("Replace saved setup", &format!("Replace the setup saved in slot {slot}?"))
+                {
+                    self.save_setup(slot, None).map(|m| {
+                        if let Some(t) = &self.tray {
+                            t.notify(&format!("Setup saved to slot {slot}"), &m.summary());
+                        }
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            c if c > CMD_RESTORE_SETUP && c <= CMD_RESTORE_SETUP + setups::SLOTS as u32 => {
+                let slot = (c - CMD_RESTORE_SETUP) as usize;
+                let summary = slots[slot - 1].as_ref().map(|m| m.summary()).unwrap_or_default();
+                if self.confirm(
+                    "Restore saved setup",
+                    &format!(
+                        "Restore slot {slot} ({summary})?\n\nAll groups and icon positions are replaced. The current setup is backed up first."
+                    ),
+                ) {
+                    self.restore_setup(slot)
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         };
@@ -471,6 +989,48 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     app.on_title_moved(HWND(wp.0 as *mut _));
                 }
             });
+            return LRESULT(0);
+        }
+        WM_APP_RESIZE_BEGIN => {
+            DEFERRED.with(|d| d.borrow_mut().push((msg, wp.0)));
+            unsafe { SetTimer(Some(hwnd), TIMER_DEFERRED, 1, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_RESIZE => {
+            if primary_button_down() {
+                let _ = with_app(|app| app.on_resizing()); // skipped when busy; next tick catches up
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), wp.0);
+                }
+                with_app_or_retry(hwnd, TIMER_DEFERRED, |app| app.on_resize_end());
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_DEFERRED => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app_or_retry(hwnd, TIMER_DEFERRED, |app| {
+                let queue: Vec<(u32, usize)> = DEFERRED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+                for (m, w) in queue {
+                    if m == WM_APP_RESIZE_BEGIN {
+                        app.on_resize_begin(HWND(w as *mut _));
+                    }
+                }
+                Ok(())
+            });
+            return LRESULT(0);
+        }
+        WM_APP_MCP => {
+            unsafe { SetTimer(Some(hwnd), TIMER_MCP, 1, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_MCP => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app_or_retry(hwnd, TIMER_MCP, |app| app.process_mcp());
             return LRESULT(0);
         }
         WM_APP_TITLE_DROPPED => {
@@ -747,8 +1307,17 @@ pub fn run() -> Result<()> {
         last_pos: HashMap::new(),
         last_count: -1,
         display_pending: false,
+        resize: None,
+        mcp: None,
+        mcp_rx: None,
+        undo: Vec::new(),
     };
     app.rebuild()?;
+    if app.settings.mcp_enabled
+        && let Err(e) = app.start_mcp()
+    {
+        tracing::error!(error = %format!("{e:#}"), "starting MCP server failed");
+    }
     APP.with(|a| *a.borrow_mut() = Some(app));
     // Explorer creates the NotifyIconSettings entry shortly after the first NIM_ADD.
     unsafe {

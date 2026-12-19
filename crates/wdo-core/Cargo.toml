@@ -16,6 +16,7 @@ uuid.workspace = true
 time.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
+schemars.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

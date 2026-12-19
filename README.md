@@ -2,13 +2,15 @@
 
 Organise Windows 11 desktop icons into groups, with a **separate layout remembered for every monitor combination**. Unplug the laptop, connect the TV or start a Moonlight session, and the right layout comes back when that set of monitors returns.
 
-> Status: **0.1 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
+> Status: **0.2 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What works now
 - Colourful group panels drawn *behind* the real desktop icons (Windows 11 24H2+ desktop host).
 - Drag icons into a group, between groups, out of a group, or re-order inside a group — Explorer does the drag, the organizer re-flows the groups. New desktop files land in the default group.
-- Drag a group by its title bar to move it; positions are saved per monitor setup with automatic backups.
-- Tray icon: re-arrange icons, open data folder, start with Windows, check for updates / install update, about, quit.
+- Drag a group by its title bar to move it; resize it from the right edge, bottom edge or corner grip. Groups never overlap and stay above the taskbar. Positions are saved per monitor setup with automatic backups.
+- Five saved setups (tray → Save current setup / Restore setup): all groups, layouts and loose icon positions; undo from the tray.
+- Optional AI access via an MCP server (tray → AI access) — see [docs/mcp.md](docs/mcp.md).
+- Tray icon: saved setups, undo, AI access, re-arrange icons, open data folder, start with Windows, check for updates / install update, about, quit.
 - Per-user install with automatic updates from GitHub Releases.
 
 ## Planned features (first release)

@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod mcp;
 mod settings;
+mod setups;
 mod update;
 
 use anyhow::{Context, Result};

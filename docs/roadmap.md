@@ -18,7 +18,8 @@
 - [x] Tray icon (About / Quit), auto-promoted to the visible tray on first run, re-added after Explorer restart; app icon + version resource
 - [x] One shared D3D/D2D/DirectComposition device for all panels (~190 MB → ~60 MB)
 - [x] Start with Windows (tray toggle; enabled on first run of the installed app; removed on uninstall)
-- [ ] Group panels: create/rename/delete, resize, colour/opacity, collapse (move by title drag: done)
+- [x] Move (title drag) and resize (edges + corner grip) with no-overlap / work-area constraints
+- [ ] Group panels in the UI: create/rename/delete, colour/opacity, collapse (possible via MCP already)
 - [x] Drag icons into / out of / between groups and re-order inside a group (mouse-release detection + position reconciliation); new desktop files go to the default group; icons moved by Windows/installers snap back; drops on a portal bounce back
 - [~] Apply layout on startup and on topology change (debounced rebuild done; real hot-plug/Sunshine test pending); capture changes per topology
 - [ ] Named layouts and backups UI (restore with preview)
@@ -35,3 +36,7 @@
 ## M4: Gadgets & extras
 - Rules-based auto-sort, recycle bin, drive space, system monitor, clock, media controls, …
 - Quick-hide, roll-up, tabs; virtual desktop support
+
+## 0.2 additions
+- [x] Five saved setups in the tray (save/restore, confirmation, pre-restore backup, undo)
+- [x] MCP server toggle (streamable HTTP, loopback) with layout ops, dry-run, validation, backups, undo — docs/mcp.md

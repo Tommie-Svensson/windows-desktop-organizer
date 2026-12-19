@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/wdo-core", "crates/wdo-platform", "crates/wdo-app"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT OR Apache-2.0"
@@ -26,6 +26,11 @@ tracing-appender = "0.2"
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 tempfile = "3"
+schemars = "1"
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+tokio-util = "0.7"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 # Installer/updater runtime; keep in lock-step with the `vpk` CLI version used in release.yml.
 velopack = "=1.2.161"
 windows-core = "0.101"
@@ -55,6 +60,10 @@ windows = { version = "0.101", features = [
     "Win32_System_Console",
     "Win32_System_Registry",
     "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
 ] }
 
 [profile.release]

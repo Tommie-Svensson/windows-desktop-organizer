@@ -12,11 +12,20 @@ pub struct Settings {
     pub autostart_initialized: bool,
     /// Check GitHub Releases for updates on start and daily.
     pub check_updates: bool,
+    /// Run the MCP server (AI assistants) while the organizer runs.
+    pub mcp_enabled: bool,
+    /// Loopback port of the MCP server.
+    pub mcp_port: u16,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { autostart_initialized: false, check_updates: true }
+        Self {
+            autostart_initialized: false,
+            check_updates: true,
+            mcp_enabled: false,
+            mcp_port: crate::mcp::DEFAULT_PORT,
+        }
     }
 }
 

@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics, HICON, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LoadImageW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON,
+    LR_DEFAULTCOLOR, LoadImageW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, SM_CXSMICON,
     SM_CYSMICON, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON,
     TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_USER,
 };
@@ -26,6 +26,7 @@ const TRAY_UID: u32 = 1;
 /// A popup menu entry.
 pub enum MenuItem<'a> {
     Item { id: u32, label: &'a str, enabled: bool, checked: bool },
+    Submenu { label: &'a str, items: Vec<MenuItem<'a>> },
     Separator,
 }
 
@@ -188,10 +189,9 @@ pub fn anchor(wparam: WPARAM) -> POINT {
     POINT { x: (wparam.0 & 0xFFFF) as u16 as i16 as i32, y: ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32 }
 }
 
-/// Show a popup menu at `at` (or the cursor) and return the chosen command id (0 = dismissed).
-pub fn show_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 {
+fn build_menu(items: &[MenuItem<'_>]) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let menu = CreatePopupMenu().ok()?;
         for item in items {
             let _ = match item {
                 MenuItem::Item { id, label, enabled, checked } => {
@@ -204,9 +204,21 @@ pub fn show_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 
                     }
                     AppendMenuW(menu, flags, *id as usize, &HSTRING::from(*label))
                 }
+                MenuItem::Submenu { label, items } => match build_menu(items) {
+                    Some(sub) => AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, &HSTRING::from(*label)),
+                    None => Ok(()),
+                },
                 MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             };
         }
+        Some(menu)
+    }
+}
+
+/// Show a popup menu at `at` (or the cursor) and return the chosen command id (0 = dismissed).
+pub fn show_menu(owner: HWND, at: Option<POINT>, items: &[MenuItem<'_>]) -> u32 {
+    unsafe {
+        let Some(menu) = build_menu(items) else { return 0 };
         let pt = at.unwrap_or_else(|| {
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);

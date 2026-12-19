@@ -10,6 +10,7 @@ pub mod engine;
 pub mod geometry;
 pub mod model;
 pub mod monitor;
+pub mod ops;
 pub mod store;
 pub mod sync;
 

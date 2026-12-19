@@ -29,7 +29,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -56,7 +56,13 @@ impl Rgba {
     fn d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 }
     }
+    /// For `Clear` (writes the colour directly into a premultiplied target).
+    fn premultiplied(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { r: self.0 * self.3, g: self.1 * self.3, b: self.2 * self.3, a: self.3 }
+    }
 }
+
+const INVISIBLE_GRIP_BG: Rgba = Rgba(1.0, 1.0, 1.0, 0.01);
 
 /// One set of D3D11 / D2D / DirectComposition / DirectWrite objects shared by every panel.
 /// (A device per panel costs ~15 MB each.) Single-threaded: create and use on the UI thread.
@@ -183,6 +189,54 @@ impl CompositionSurface {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Resize the swap chain (the caller redraws afterwards).
+    pub fn resize(&mut self, width: u32, height: u32) -> crate::Result<()> {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == (self.width, self.height) {
+            return Ok(());
+        }
+        unsafe {
+            self.dc.SetTarget(None);
+            self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        self.width = width;
+        self.height = height;
+        self.bind_target()
+    }
+
+    /// Fill the whole surface with one colour (used for invisible hit-test strips).
+    pub fn fill(&self, c: Rgba) -> crate::Result<()> {
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&c.premultiplied()));
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dev.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Resize grip: transparent square with three diagonal dot rows in the bottom-right corner.
+    pub fn draw_grip(&self, c: Rgba) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&INVISIBLE_GRIP_BG.premultiplied()));
+            let b = self.dc.CreateSolidColorBrush(&c.d2d(), None)?;
+            let s = 2.2f32;
+            for (i, j) in [(1, 1), (2, 1), (3, 1), (2, 2), (3, 2), (3, 3)] {
+                let cx = w - 4.0 * (4 - i) as f32 + 1.0;
+                let cy = h - 4.0 * (j) as f32 + 1.0;
+                let r = D2D_RECT_F { left: cx - s / 2.0, top: cy - s / 2.0, right: cx + s / 2.0, bottom: cy + s / 2.0 };
+                self.dc.FillRectangle(&r, &b);
+            }
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dev.commit()?;
+        }
+        Ok(())
     }
 
     /// Group body: rounded translucent rectangle, optional small centred text (e.g. portal hint).

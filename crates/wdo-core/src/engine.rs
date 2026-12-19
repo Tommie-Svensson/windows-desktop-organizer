@@ -189,7 +189,8 @@ pub fn adopt(doc: &mut Document, topo: &Topology, resolved: &Resolved) {
     entry.placements = placements;
 }
 
-fn best_monitor(topo: &Topology, r: Rect) -> Option<&crate::monitor::MonitorDescriptor> {
+/// The monitor that contains most of `r` (or the primary).
+pub fn best_monitor(topo: &Topology, r: Rect) -> Option<&crate::monitor::MonitorDescriptor> {
     let area = |a: &Rect| -> i64 {
         let x = (r.right().min(a.right()) - r.x.max(a.x)).max(0) as i64;
         let y = (r.bottom().min(a.bottom()) - r.y.max(a.y)).max(0) as i64;
@@ -220,6 +221,62 @@ pub fn drop_index(group: Rect, count: usize, p: Point, m: &Metrics) -> usize {
     let c = ((p.x - group.x - m.padding) / m.icon_cell.w).clamp(0, cols - 1);
     let r = ((p.y - group.y - m.title_height - m.padding) / m.icon_cell.h).max(0);
     ((r * cols + c) as usize).min(count)
+}
+
+/// Minimum gap kept between panels when resizing.
+pub const PANEL_GAP: i32 = 4;
+
+/// Smallest panel that still shows one icon.
+pub fn min_panel_size(m: &Metrics) -> crate::geometry::Size {
+    crate::geometry::Size::new(2 * m.padding + m.icon_cell.w, m.title_height + 2 * m.padding + m.icon_cell.h)
+}
+
+/// New rectangle for a resize that moves the right and/or bottom edge by (dx, dy) from `start`.
+/// Respects the minimum size, stays inside `bounds` (monitor work area) and stops at other
+/// panels instead of overlapping them.
+#[allow(clippy::too_many_arguments)]
+pub fn constrain_resize(
+    start: Rect,
+    right: bool,
+    bottom: bool,
+    dx: i32,
+    dy: i32,
+    min: crate::geometry::Size,
+    bounds: Rect,
+    others: &[Rect],
+) -> Rect {
+    let mut w = if right { (start.w + dx).max(min.w) } else { start.w };
+    let mut h = if bottom { (start.h + dy).max(min.h) } else { start.h };
+    w = w.min(bounds.right() - start.x).max(min.w.min(start.w));
+    h = h.min(bounds.bottom() - start.y).max(min.h.min(start.h));
+    // Stop the right edge at panels beside us (vertical overlap with the candidate).
+    if right {
+        for o in others {
+            let v_overlap = start.y < o.bottom() && o.y < start.y + h;
+            if v_overlap && o.x >= start.right() {
+                w = w.min(o.x - PANEL_GAP - start.x);
+            }
+        }
+    }
+    if bottom {
+        for o in others {
+            let h_overlap = start.x < o.right() && o.x < start.x + w;
+            if h_overlap && o.y >= start.bottom() {
+                h = h.min(o.y - PANEL_GAP - start.y);
+            }
+        }
+    }
+    let r = Rect::new(start.x, start.y, w.max(1), h.max(1));
+    if others.iter().any(|o| o.intersects(&r)) { start } else { r }
+}
+
+/// True if `r` lies inside `bounds` and does not overlap any of `others`.
+pub fn placement_ok(r: Rect, bounds: Rect, others: &[Rect]) -> bool {
+    r.x >= bounds.x
+        && r.y >= bounds.y
+        && r.right() <= bounds.right()
+        && r.bottom() <= bounds.bottom()
+        && !others.iter().any(|o| o.intersects(&r))
 }
 
 #[cfg(test)]
@@ -318,5 +375,29 @@ mod tests {
         assert_eq!(slots[3], Point::new(106, 136 + 91));
         assert_eq!(drop_index(g, 4, Point::new(106 + 91 + 10, 140), &m), 1);
         assert_eq!(drop_index(g, 4, Point::new(106 + 182 + 10, 140 + 91), &m), 4);
+    }
+
+    #[test]
+    fn resize_respects_min_bounds_and_neighbours() {
+        let m = Metrics::default();
+        let min = min_panel_size(&m);
+        let bounds = Rect::new(0, 0, 2000, 1000);
+        let start = Rect::new(100, 100, 400, 300);
+        let others = [Rect::new(600, 120, 300, 300), Rect::new(100, 600, 300, 200)];
+        // grow right: stops before the neighbour at x=600
+        let r = constrain_resize(start, true, false, 1000, 0, min, bounds, &others);
+        assert_eq!(r, Rect::new(100, 100, 600 - PANEL_GAP - 100, 300));
+        // grow down: stops before the panel below at y=600
+        let r = constrain_resize(start, false, true, 0, 900, min, bounds, &others);
+        assert_eq!(r.h, 600 - PANEL_GAP - 100);
+        // shrink below minimum
+        let r = constrain_resize(start, true, true, -1000, -1000, min, bounds, &others);
+        assert_eq!((r.w, r.h), (min.w, min.h));
+        // out of bounds
+        let r = constrain_resize(Rect::new(1800, 800, 150, 150), true, true, 500, 500, min, bounds, &[]);
+        assert_eq!((r.right(), r.bottom()), (2000, 1000));
+        assert!(placement_ok(Rect::new(100, 100, 400, 300), bounds, &others));
+        assert!(!placement_ok(Rect::new(500, 100, 400, 300), bounds, &others));
+        assert!(!placement_ok(Rect::new(1900, 100, 400, 300), bounds, &[]));
     }
 }

@@ -1,0 +1,64 @@
+name: release
+
+# Push a tag like v0.1.0 to build a Velopack installer and publish a GitHub Release.
+# Installing a newer release replaces the app in %LocalAppData%\WindowsDesktopOrganizer;
+# user data in %APPDATA%\WindowsDesktopOrganizer is never touched by install/update/uninstall.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VPK_VERSION: 1.2.161 # keep equal to the `velopack` crate version in Cargo.toml
+  PACK_ID: WindowsDesktopOrganizer
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Version from tag
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($v -ne $cargo) { throw "Tag $v does not match workspace version $cargo" }
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p wdo-app
+
+      - name: Stage files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/WindowsDesktopOrganizer.exe dist/
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md dist/
+
+      - name: Install vpk
+        run: dotnet tool install -g vpk --version ${{ env.VPK_VERSION }}
+
+      - name: Fetch previous release (for delta packages)
+        continue-on-error: true
+        run: vpk download github --repoUrl ${{ github.server_url }}/${{ github.repository }} --token ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pack
+        run: >
+          vpk pack --packId ${{ env.PACK_ID }} --packVersion ${{ env.VERSION }}
+          --packDir dist --mainExe WindowsDesktopOrganizer.exe
+          --packTitle "Windows Desktop Organizer" --packAuthors "Tommie Svensson"
+
+      - name: Publish GitHub release
+        run: >
+          vpk upload github --repoUrl ${{ github.server_url }}/${{ github.repository }}
+          --token ${{ secrets.GITHUB_TOKEN }} --publish
+          --releaseName "WindowsDesktopOrganizer ${{ env.VERSION }}" --tag ${{ github.ref_name }}

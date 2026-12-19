@@ -6,13 +6,19 @@
 use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetSysColor, GetSysColorBrush, HBRUSH, HDC,
     HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, SetBkColor,
 };
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, FillRect, GetDC, ReleaseDC, SelectObject,
+    SetTextColor,
+};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{
@@ -27,26 +33,51 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_QUIT, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
     WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
-use windows_core::{HSTRING, PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, HMENU, IDC_ARROW, LoadCursorW, WINDOW_STYLE, WM_CTLCOLOREDIT, WM_ERASEBKGND,
+};
+use windows_core::{BOOL, HSTRING, PCWSTR, w};
 
 const EM_SETSEL: u32 = 0x00B1;
+const SS_NOPREFIX: u32 = 0x80;
+const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+const DARK_BG: u32 = 0x00202020; // COLORREF = 0x00BBGGRR
+const DARK_EDIT: u32 = 0x002D2D2D;
+const DARK_TEXT: u32 = 0x00F0F0F0;
 
 thread_local! {
     static DONE: Cell<Option<bool>> = const { Cell::new(None) };
     static EDIT: Cell<isize> = const { Cell::new(0) };
     static RESULT: RefCell<String> = const { RefCell::new(String::new()) };
+    static DARK: Cell<bool> = const { Cell::new(false) };
+    static BRUSHES: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+}
+
+fn dark_brushes() -> (HBRUSH, HBRUSH) {
+    let (mut bg, mut ed) = BRUSHES.with(Cell::get);
+    if bg == 0 {
+        unsafe {
+            bg = CreateSolidBrush(COLORREF(DARK_BG)).0 as isize;
+            ed = CreateSolidBrush(COLORREF(DARK_EDIT)).0 as isize;
+        }
+        BRUSHES.with(|b| b.set((bg, ed)));
+    }
+    (HBRUSH(bg as *mut _), HBRUSH(ed as *mut _))
 }
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let dark = DARK.with(Cell::get);
     match msg {
         WM_COMMAND => {
             let id = (wp.0 & 0xFFFF) as i32;
             if id == IDOK.0 {
                 let edit = HWND(EDIT.with(Cell::get) as *mut _);
-                let n = unsafe { GetWindowTextLengthW(edit) } as usize;
-                let mut buf = vec![0u16; n + 1];
-                let got = unsafe { GetWindowTextW(edit, &mut buf) } as usize;
-                RESULT.with(|r| *r.borrow_mut() = String::from_utf16_lossy(&buf[..got]));
+                if !edit.is_invalid() {
+                    let n = unsafe { GetWindowTextLengthW(edit) } as usize;
+                    let mut buf = vec![0u16; n + 1];
+                    let got = unsafe { GetWindowTextW(edit, &mut buf) } as usize;
+                    RESULT.with(|r| *r.borrow_mut() = String::from_utf16_lossy(&buf[..got]));
+                }
                 DONE.with(|d| d.set(Some(true)));
                 return LRESULT(0);
             }
@@ -59,14 +90,30 @@ unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             DONE.with(|d| d.set(Some(false)));
             return LRESULT(0);
         }
-        WM_CTLCOLORSTATIC => {
-            // Label on the window background colour (default is the grey dialog colour).
-            unsafe {
-                let hdc = HDC(wp.0 as *mut _);
-                SetBkColor(hdc, COLORREF(GetSysColor(COLOR_WINDOW)));
-                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+        WM_ERASEBKGND => unsafe {
+            let hdc = HDC(wp.0 as *mut _);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let brush = if dark { dark_brushes().0 } else { GetSysColorBrush(COLOR_WINDOW) };
+            FillRect(hdc, &rc, brush);
+            return LRESULT(1);
+        },
+        WM_CTLCOLORSTATIC => unsafe {
+            let hdc = HDC(wp.0 as *mut _);
+            if dark {
+                SetTextColor(hdc, COLORREF(DARK_TEXT));
+                SetBkColor(hdc, COLORREF(DARK_BG));
+                return LRESULT(dark_brushes().0.0 as isize);
             }
-        }
+            SetBkColor(hdc, COLORREF(GetSysColor(COLOR_WINDOW)));
+            return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+        },
+        WM_CTLCOLOREDIT if dark => unsafe {
+            let hdc = HDC(wp.0 as *mut _);
+            SetTextColor(hdc, COLORREF(DARK_TEXT));
+            SetBkColor(hdc, COLORREF(DARK_EDIT));
+            return LRESULT(dark_brushes().1.0 as isize);
+        },
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
@@ -108,23 +155,47 @@ fn message_font(dpi: u32) -> Option<HFONT> {
     }
 }
 
-/// Ask for a line of text. Returns `None` if cancelled. Shown near the mouse cursor.
-pub fn prompt_text(title: &str, label: &str, initial: &str) -> Option<String> {
+/// Height (px) of `text` wrapped to `width` px in `font`.
+fn text_height(font: Option<HFONT>, text: &str, width: i32) -> i32 {
+    unsafe {
+        let dc = GetDC(None);
+        let old = font.map(|f| SelectObject(dc, HGDIOBJ(f.0)));
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rc = RECT { left: 0, top: 0, right: width, bottom: 0 };
+        DrawTextW(dc, &mut wide, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        if let Some(o) = old {
+            SelectObject(dc, o);
+        }
+        ReleaseDC(None, dc);
+        rc.bottom - rc.top
+    }
+}
+
+/// Our own small modal dialog (follows the dark/light appearance). With `edit` it asks for a
+/// line of text; without, it is a yes/no question. Returns `None` when cancelled.
+fn run_dialog(title: &str, label: &str, edit: Option<&str>, ok: &str, cancel: &str) -> Option<String> {
     let at = cursor();
     let (dpi, work) = monitor_at(at);
     let s = |v: i32| v * dpi as i32 / 96;
+    let dark = crate::theme::is_dark();
+    DARK.with(|d| d.set(dark));
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(prompt_proc),
             hInstance: hinst.into(),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: w!("WDO.Prompt"),
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let (ww, wh) = (s(400), s(150));
+        let font = message_font(dpi);
+        let inner_w = 420;
+        let label_h = (text_height(font, label, s(inner_w)) * 96 / dpi as i32).max(20);
+        let edit_h = if edit.is_some() { 38 } else { 0 };
+        let client_h = 14 + label_h + 12 + edit_h + 30 + 14;
+        let (ww, wh) = (s(inner_w + 28 + 16), s(client_h + 40));
         let x = (at.x - ww / 2).clamp(work.left, (work.right - ww).max(work.left));
         let y = (at.y - wh / 3).clamp(work.top, (work.bottom - wh).max(work.top));
         let hwnd = CreateWindowExW(
@@ -142,19 +213,25 @@ pub fn prompt_text(title: &str, label: &str, initial: &str) -> Option<String> {
             None,
         )
         .ok()?;
-        let font = message_font(dpi);
-        let child = |class: PCWSTR, text: &str, style: u32, ex: WINDOW_EX_STYLE, r: (i32, i32, i32, i32), id: i32| {
+        let on: BOOL = BOOL::from(dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(DWMWA_USE_IMMERSIVE_DARK_MODE as i32),
+            &on as *const _ as *const _,
+            size_of::<BOOL>() as u32,
+        );
+        let child = |class: PCWSTR, text: &str, style: u32, r: (i32, i32, i32, i32), id: i32| {
             let h = CreateWindowExW(
-                ex,
+                WINDOW_EX_STYLE(0),
                 class,
                 &HSTRING::from(text),
-                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
+                WINDOW_STYLE(style) | WS_CHILD | WS_VISIBLE,
                 s(r.0),
                 s(r.1),
                 s(r.2),
                 s(r.3),
                 Some(hwnd),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as isize as *mut _)),
+                Some(HMENU(id as isize as *mut _)),
                 Some(hinst.into()),
                 None,
             )
@@ -164,37 +241,61 @@ pub fn prompt_text(title: &str, label: &str, initial: &str) -> Option<String> {
             }
             h
         };
-        child(w!("STATIC"), label, 0, WINDOW_EX_STYLE(0), (14, 12, 360, 20), -1);
-        let edit = child(
-            w!("EDIT"),
-            initial,
-            (WS_TABSTOP | WS_BORDER).0 | ES_AUTOHSCROLL as u32,
-            WINDOW_EX_STYLE(0),
-            (14, 36, 356, 24),
-            100,
-        )?;
-        child(
+        child(w!("STATIC"), label, SS_NOPREFIX, (14, 14, inner_w, label_h), -1);
+        let mut y0 = 14 + label_h + 12;
+        let edit_hwnd = match edit {
+            Some(initial) => {
+                let e = child(
+                    w!("EDIT"),
+                    initial,
+                    (WS_TABSTOP | WS_BORDER).0 | ES_AUTOHSCROLL as u32,
+                    (14, y0, inner_w, 26),
+                    100,
+                )?;
+                if dark {
+                    let _ = SetWindowTheme(e, w!("DarkMode_CFD"), PCWSTR::null());
+                }
+                y0 += 38;
+                Some(e)
+            }
+            None => None,
+        };
+        let bw = 96;
+        let okb = child(
             w!("BUTTON"),
-            "OK",
+            ok,
             WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
-            WINDOW_EX_STYLE(0),
-            (196, 72, 84, 28),
+            (14 + inner_w - 2 * bw - 8, y0, bw, 30),
             IDOK.0,
         );
-        child(
+        let cb = child(
             w!("BUTTON"),
-            "Cancel",
+            cancel,
             WS_TABSTOP.0 | BS_PUSHBUTTON as u32,
-            WINDOW_EX_STYLE(0),
-            (286, 72, 84, 28),
+            (14 + inner_w - bw, y0, bw, 30),
             IDCANCEL.0,
         );
-        EDIT.with(|e| e.set(edit.0 as isize));
+        if dark {
+            for b in [okb, cb].into_iter().flatten() {
+                crate::theme::allow_dark(b);
+                let _ = SetWindowTheme(b, w!("DarkMode_Explorer"), PCWSTR::null());
+            }
+        }
+        EDIT.with(|e| e.set(edit_hwnd.map(|h| h.0 as isize).unwrap_or(0)));
         DONE.with(|d| d.set(None));
+        RESULT.with(|r| r.borrow_mut().clear());
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(edit));
-        SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        match (edit_hwnd, okb) {
+            (Some(e), _) => {
+                let _ = SetFocus(Some(e));
+                SendMessageW(e, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            (None, Some(b)) => {
+                let _ = SetFocus(Some(b));
+            }
+            _ => {}
+        }
 
         let mut msg = MSG::default();
         let mut quit = false;
@@ -216,13 +317,18 @@ pub fn prompt_text(title: &str, label: &str, initial: &str) -> Option<String> {
             PostQuitMessage(msg.wParam.0 as i32);
             return None;
         }
-        if DONE.with(Cell::get) == Some(true) {
-            let t = RESULT.with(|r| r.borrow().trim().to_string());
-            (!t.is_empty()).then_some(t)
-        } else {
-            None
-        }
+        (DONE.with(Cell::get) == Some(true)).then(|| RESULT.with(|r| r.borrow().trim().to_string()))
     }
+}
+
+/// Ask for a line of text. Returns `None` if cancelled or empty. Shown near the mouse cursor.
+pub fn prompt_text(title: &str, label: &str, initial: &str) -> Option<String> {
+    run_dialog(title, label, Some(initial), "OK", "Cancel").filter(|t| !t.is_empty())
+}
+
+/// Yes/No question (themed like the menus). True = yes.
+pub fn confirm(title: &str, text: &str, yes: &str, no: &str) -> bool {
+    run_dialog(title, text, None, yes, no).is_some()
 }
 
 thread_local! {

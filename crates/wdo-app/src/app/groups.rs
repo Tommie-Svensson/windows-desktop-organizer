@@ -24,6 +24,10 @@ const GM_HIDDEN: u32 = 2009;
 const GM_COLOR_BASE: u32 = 2100;
 const GM_OPACITY_BASE: u32 = 2200;
 const GM_SORT_BASE: u32 = 2300;
+const GM_ICON_SIZE_BASE: u32 = 2400;
+const GM_FIT: u32 = 2010;
+const ICON_SIZES: [(u32, &str); 5] =
+    [(32, "Small"), (48, "Medium"), (96, "Large"), (160, "Extra large"), (256, "Huge")];
 
 /// Preset group colours (name, `#RRGGBB`).
 pub const PALETTE: &[(&str, &str)] = &[
@@ -108,9 +112,10 @@ impl App {
         ];
         match &g.kind {
             GroupKind::Icons => {
+                items.push(MenuItem::item(GM_FIT, "Fit size to icons"));
                 items.push(MenuItem::check(GM_DEFAULT, "New desktop files go here", g.default_for_new_items));
             }
-            GroupKind::FolderPortal { sort, show_hidden, .. } => {
+            GroupKind::FolderPortal { sort, show_hidden, icon_size, .. } => {
                 items.push(MenuItem::Separator);
                 items.push(MenuItem::item(GM_PORTAL_OPEN, "Open folder in Explorer"));
                 items.push(MenuItem::item(GM_PORTAL_CHANGE, "Change folder…"));
@@ -120,6 +125,14 @@ impl App {
                         .iter()
                         .enumerate()
                         .map(|(i, (s, l))| MenuItem::check(GM_SORT_BASE + i as u32, l, s == sort))
+                        .collect(),
+                });
+                items.push(MenuItem::Submenu {
+                    label: "Icon size",
+                    items: ICON_SIZES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (px, l))| MenuItem::check(GM_ICON_SIZE_BASE + i as u32, l, px == icon_size))
                         .collect(),
                 });
                 items.push(MenuItem::check(GM_HIDDEN, "Show hidden files", *show_hidden));
@@ -157,6 +170,17 @@ impl App {
             }
             GM_PORTAL_CHANGE => self.change_portal_folder(gid),
             GM_HIDDEN => self.update_portal(gid, |_, _, hidden| *hidden = !*hidden),
+            GM_FIT => self.fit_to_icons(gid),
+            c if (GM_ICON_SIZE_BASE..GM_ICON_SIZE_BASE + ICON_SIZES.len() as u32).contains(&c) => {
+                let px = ICON_SIZES[(c - GM_ICON_SIZE_BASE) as usize].0;
+                if let Some(g) = self.doc.group_mut(gid)
+                    && let GroupKind::FolderPortal { icon_size, .. } = &mut g.kind
+                {
+                    *icon_size = px;
+                }
+                self.save("change")?;
+                self.restyle(gid)
+            }
             c if (GM_COLOR_BASE..GM_COLOR_BASE + PALETTE.len() as u32).contains(&c) => {
                 self.set_style(gid, Some(PALETTE[(c - GM_COLOR_BASE) as usize].1.to_string()), None)
             }
@@ -169,6 +193,46 @@ impl App {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Shrink/grow an icon group to exactly fit its icons (keeping its column count when possible).
+    fn fit_to_icons(&mut self, gid: GroupId) -> Result<()> {
+        let Some(g) = self.doc.group(gid).cloned() else { return Ok(()) };
+        let Some((key, rect, collapsed)) =
+            self.panels.iter().find(|(_, (x, _, _))| *x == gid).map(|(k, (_, p, c))| (*k, p.rect(), *c))
+        else {
+            return Ok(());
+        };
+        let grid = super::size_grid(&g);
+        let n = g.items.len().max(1) as i32;
+        let cols_now = ((rect.w - grid.base.w) / grid.cell.w).max(1);
+        let cols = cols_now.min(n);
+        let rows = (n + cols - 1) / cols;
+        let size = grid.size(cols, rows);
+        let target = Rect::new(rect.x, rect.y, size.w, size.h);
+        let bounds = self.bounds_for(target);
+        let others = self.other_rects(key);
+        let gap = self.settings.panel_spacing;
+        let target = if wdo_core::engine::spaced_ok(target, bounds, &others, gap) {
+            target
+        } else {
+            match wdo_core::engine::nearest_free(target, bounds, &others, gap) {
+                Some(r) => r,
+                None => {
+                    self.no_space();
+                    return Ok(());
+                }
+            }
+        };
+        if let Some((_, p, _)) = self.panels.get(&key) {
+            p.set_rect(target)?;
+            p.set_committed(target);
+        }
+        tracing::info!(group = %g.title, cols, rows, "group fitted to icons");
+        wdo_core::engine::capture_group(&mut self.doc, &self.topo, gid, target, collapsed);
+        self.save("change")?;
+        self.arrange_icons(&[gid])?;
+        self.sync_icons()
     }
 
     pub(super) fn rename_group(&mut self, gid: GroupId) -> Result<()> {
@@ -200,7 +264,7 @@ impl App {
 
     fn update_portal(&mut self, gid: GroupId, f: impl FnOnce(&mut String, &mut PortalSort, &mut bool)) -> Result<()> {
         if let Some(g) = self.doc.group_mut(gid)
-            && let GroupKind::FolderPortal { path, sort, show_hidden } = &mut g.kind
+            && let GroupKind::FolderPortal { path, sort, show_hidden, .. } = &mut g.kind
         {
             f(path, sort, show_hidden);
         }
@@ -260,7 +324,7 @@ impl App {
     fn place_new(&self, size: Size, target: Point) -> Option<Rect> {
         let mon = engine_monitor(self, target)?;
         let others: Vec<Rect> = self.panels.values().map(|(_, p, _)| p.rect()).collect();
-        ops::find_free_rect_near(mon, size, &others, target)
+        ops::find_free_rect_near(mon, size, &others, target, metrics().spacing)
     }
 
     fn next_color(&self) -> String {
@@ -341,6 +405,7 @@ impl App {
             path: folder.to_string_lossy().to_string(),
             sort: if downloads { PortalSort::Modified } else { PortalSort::Name },
             show_hidden: false,
+            icon_size: wdo_core::model::default_icon_size(),
         };
         g.style.color = self.next_color();
         g.style.opacity = 0.9;

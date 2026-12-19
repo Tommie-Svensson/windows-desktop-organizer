@@ -45,3 +45,9 @@
 ## 0.3 additions
 - [x] Live folder views: shell icons + thumbnails, watcher, wheel scroll, open, Explorer context menu, drag out, sort, hidden files
 - [ ] Folder views: drop files in, navigate into subfolders, keyboard
+
+## 0.4 additions
+- [x] Dark / follow-Windows / light menus and dialogs
+- [x] Right-click inside icon groups opens the group menu
+- [x] Folder views: icon sizes 32–256 px, background thumbnail workers
+- [x] Snapping (edges, neighbours, grid), whole-cell resizing, configurable group spacing enforced on move/resize/AI edits, Fit size to icons

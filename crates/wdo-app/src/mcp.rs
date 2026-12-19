@@ -109,8 +109,11 @@ const INSTRUCTIONS: &str = "Windows Desktop Organizer arranges the real Windows 
 groups (panels) on the user's monitors. Start with get_layout to see monitors (with usable areas), groups \
 (monitor-relative rectangles, colours, member icons) and loose icons. Change things with apply_changes, \
 which takes a list of edits applied atomically; use dry_run first for bigger reorganisations. Rules: groups \
-must not overlap and must fit the monitor's usable area; rectangles are monitor-relative pixels; prefer \
-auto_layout over hand-computing many rectangles; refer to icons by display name and to groups by title. \
+must not overlap, must keep metrics.group_spacing px between each other and must fit the monitor's usable \
+area; rectangles are monitor-relative pixels; size icon groups to their icon count with the formula in \
+metrics.note; prefer auto_layout over hand-computing many rectangles; refer to icons by display name and \
+to groups by title. Folder views (folder_portal) show a folder live; set_folder_view changes folder, sort \
+and icon_size (32/48/96/160/256; use 160 or 256 for image folders). \
 Files are never moved or deleted: removing a group only makes its icons loose. Every change is backed up \
 and can be reverted with undo_last_change. Save a finished arrangement with save_setup so the user can \
 recall it from the tray menu.";

@@ -118,7 +118,9 @@ pub fn sort_entries(v: &mut [Entry], sort: PortalSort) {
 fn shell_image(path: &Path, px: i32) -> Option<(u32, u32, Vec<u8>)> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut flags: SIIGBF = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK;
-    if !IMAGE_EXTS.contains(&ext.as_str()) {
+    // Small sizes: real thumbnails only for pictures (icons read better). Large sizes: previews
+    // for everything that has one (videos, documents, folders), else the icon.
+    if px < 96 && !IMAGE_EXTS.contains(&ext.as_str()) {
         flags |= SIIGBF_ICONONLY;
     }
     unsafe {
@@ -172,6 +174,101 @@ fn fix_alpha(bgra: &mut [u8]) {
         }
     }
 }
+
+/// Posted to the main window when background thumbnails are ready; then call
+/// [`crate::panel::deliver_thumbnails`].
+pub const WM_APP_THUMBS_READY: u32 = WM_APP + 32;
+
+/// Thumbnails are extracted on worker threads (video/document previews can take a while), newest
+/// request first, so the desktop never stalls.
+mod thumbs {
+    use super::*;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    pub struct Job {
+        pub body: isize,
+        pub path: PathBuf,
+        pub modified: SystemTime,
+        pub px: i32,
+    }
+    pub struct Done {
+        pub body: isize,
+        pub path: PathBuf,
+        pub modified: SystemTime,
+        pub px: i32,
+        pub image: Option<(u32, u32, Vec<u8>)>,
+    }
+    struct Queue {
+        jobs: Mutex<Vec<Job>>,
+        cv: Condvar,
+        done: Mutex<Vec<Done>>,
+        notify: isize,
+    }
+    static Q: OnceLock<Queue> = OnceLock::new();
+    const WORKERS: usize = 2;
+    const MAX_QUEUED: usize = 400;
+
+    fn queue(notify: HWND) -> &'static Queue {
+        Q.get_or_init(|| {
+            for n in 0..WORKERS {
+                let _ = std::thread::Builder::new().name(format!("thumbs-{n}")).spawn(worker);
+            }
+            Queue {
+                jobs: Mutex::new(Vec::new()),
+                cv: Condvar::new(),
+                done: Mutex::new(Vec::new()),
+                notify: notify.0 as isize,
+            }
+        })
+    }
+
+    fn worker() {
+        let _com = crate::com::ComApartment::sta();
+        loop {
+            let Some(q) = Q.get() else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            };
+            let job = {
+                let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                while jobs.is_empty() {
+                    jobs = q.cv.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                }
+                jobs.pop().expect("non-empty") // newest first
+            };
+            let image = shell_image(&job.path, job.px);
+            q.done.lock().unwrap_or_else(|e| e.into_inner()).push(Done {
+                body: job.body,
+                path: job.path,
+                modified: job.modified,
+                px: job.px,
+                image,
+            });
+            unsafe {
+                let _ = PostMessageW(Some(HWND(q.notify as *mut _)), WM_APP_THUMBS_READY, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    pub fn request(notify: HWND, job: Job) {
+        let q = queue(notify);
+        let mut jobs = q.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.iter().any(|j| j.body == job.body && j.path == job.path && j.px == job.px) {
+            return;
+        }
+        if jobs.len() >= MAX_QUEUED {
+            jobs.remove(0); // oldest (probably scrolled away)
+        }
+        jobs.push(job);
+        q.cv.notify_one();
+    }
+
+    pub fn take_done() -> Vec<Done> {
+        Q.get().map(|q| std::mem::take(&mut *q.done.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default()
+    }
+}
+
+pub use thumbs::{Done as ThumbDone, take_done as take_thumbnails};
 
 /// Background thread that posts `WM_APP_PORTAL_CHANGED` when the folder changes (debounced).
 pub struct FolderWatcher {
@@ -259,6 +356,11 @@ pub struct PortalView {
     entries: Vec<Entry>,
     error: Option<String>,
     icons: HashMap<PathBuf, (SystemTime, Option<ID2D1Bitmap1>)>,
+    /// Thumbnails requested from the workers and not delivered yet.
+    pending: std::collections::HashSet<PathBuf>,
+    /// Body window (tags thumbnail requests) and the window to notify.
+    body: isize,
+    notify: isize,
     pub scroll: i32,
     pub hover: Option<usize>,
     pub selected: Option<usize>,
@@ -275,6 +377,9 @@ impl PortalView {
             entries: Vec::new(),
             error: None,
             icons: HashMap::new(),
+            pending: std::collections::HashSet::new(),
+            body: 0,
+            notify: 0,
             scroll: 0,
             hover: None,
             selected: None,
@@ -287,6 +392,8 @@ impl PortalView {
     }
 
     pub fn start_watching(&mut self, notify: HWND, body: HWND) {
+        self.body = body.0 as isize;
+        self.notify = notify.0 as isize;
         self.watcher = FolderWatcher::start(&self.cfg.folder, notify, body);
         if self.watcher.is_none() {
             tracing::warn!(folder = %self.cfg.folder.display(), "cannot watch folder for changes");
@@ -310,6 +417,7 @@ impl PortalView {
         self.hover = None;
         let live: std::collections::HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         self.icons.retain(|p, _| live.contains(p));
+        self.pending.clear();
     }
 
     pub fn entry(&self, i: usize) -> Option<&Entry> {
@@ -372,7 +480,24 @@ impl PortalView {
         (i < self.entries.len()).then_some(i)
     }
 
-    /// Draw into the body surface (loads icons of visible cells on demand).
+    /// Take a finished thumbnail. Returns true if it belongs to this view (redraw needed).
+    pub fn accept_thumbnail(&mut self, d: ThumbDone, surf: &CompositionSurface) -> bool {
+        self.pending.remove(&d.path);
+        if d.px != self.cfg.icon_px || !self.entries.iter().any(|e| e.path == d.path) {
+            return false;
+        }
+        let bmp = d.image.and_then(|(w, h, px)| surf.create_bitmap(w, h, &px).ok());
+        self.icons.insert(d.path, (d.modified, bmp));
+        true
+    }
+
+    /// Forget all icons (after the icon size changed).
+    pub fn clear_icons(&mut self) {
+        self.icons.clear();
+        self.pending.clear();
+    }
+
+    /// Draw into the body surface (requests thumbnails of visible cells from the workers).
     pub fn draw(&mut self, surf: &CompositionSurface, fill: Rgba, radius: f32) -> crate::Result<()> {
         let (w, h) = surf.size();
         let (w, h) = (w as i32, h as i32);
@@ -387,10 +512,24 @@ impl PortalView {
         for &i in &visible {
             let e = &self.entries[i];
             let stale = self.icons.get(&e.path).is_none_or(|(m, _)| *m != e.modified);
-            if stale {
-                let bmp = shell_image(&e.path, self.cfg.icon_px)
-                    .and_then(|(bw, bh, px)| surf.create_bitmap(bw, bh, &px).ok());
-                self.icons.insert(e.path.clone(), (e.modified, bmp));
+            if stale && !self.pending.contains(&e.path) {
+                if self.notify == 0 {
+                    // No worker target (not watching): load synchronously.
+                    let bmp = shell_image(&e.path, self.cfg.icon_px)
+                        .and_then(|(bw, bh, px)| surf.create_bitmap(bw, bh, &px).ok());
+                    self.icons.insert(e.path.clone(), (e.modified, bmp));
+                } else {
+                    self.pending.insert(e.path.clone());
+                    thumbs::request(
+                        HWND(self.notify as *mut _),
+                        thumbs::Job {
+                            body: self.body,
+                            path: e.path.clone(),
+                            modified: e.modified,
+                            px: self.cfg.icon_px,
+                        },
+                    );
+                }
             }
         }
         let cells: Vec<PortalCell<'_>> = visible

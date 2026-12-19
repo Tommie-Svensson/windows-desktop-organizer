@@ -47,11 +47,13 @@ pub struct Metrics {
     pub padding: i32,
     /// Width of a collapsed (parked) group.
     pub parked_width: i32,
+    /// Gap kept between panels (and to the screen edges when snapping).
+    pub spacing: i32,
 }
 
 impl Default for Metrics {
     fn default() -> Self {
-        Self { icon_cell: Size::new(91, 91), title_height: 30, padding: 6, parked_width: 260 }
+        Self { icon_cell: Size::new(91, 91), title_height: 30, padding: 6, parked_width: 260, spacing: DEFAULT_SPACING }
     }
 }
 
@@ -223,60 +225,222 @@ pub fn drop_index(group: Rect, count: usize, p: Point, m: &Metrics) -> usize {
     ((r * cols + c) as usize).min(count)
 }
 
-/// Minimum gap kept between panels when resizing.
-pub const PANEL_GAP: i32 = 4;
+/// Default gap kept between panels (px); the app overrides it from settings.
+pub const DEFAULT_SPACING: i32 = 16;
 
 /// Smallest panel that still shows one icon.
 pub fn min_panel_size(m: &Metrics) -> crate::geometry::Size {
     crate::geometry::Size::new(2 * m.padding + m.icon_cell.w, m.title_height + 2 * m.padding + m.icon_cell.h)
 }
 
+/// `o` grown by `gap` on every side: a rect intersecting it is closer than `gap` to `o`.
+pub fn grown(o: &Rect, gap: i32) -> Rect {
+    Rect::new(o.x - gap, o.y - gap, o.w + 2 * gap, o.h + 2 * gap)
+}
+
+/// Size grid for resizing: sizes snap to `base + n * cell` (whole icon rows/columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeGrid {
+    pub base: crate::geometry::Size,
+    pub cell: crate::geometry::Size,
+}
+
+impl SizeGrid {
+    /// Icon groups: padding on both sides, title + padding top and bottom.
+    pub fn icons(m: &Metrics) -> Self {
+        Self { base: crate::geometry::Size::new(2 * m.padding, m.title_height + 2 * m.padding), cell: m.icon_cell }
+    }
+    /// Size for `cols` x `rows` cells.
+    pub fn size(&self, cols: i32, rows: i32) -> crate::geometry::Size {
+        crate::geometry::Size::new(self.base.w + cols.max(1) * self.cell.w, self.base.h + rows.max(1) * self.cell.h)
+    }
+    /// Nearest grid value to `v`, not above `max` and not below one cell.
+    fn snap(v: i32, base: i32, cell: i32, max: i32) -> i32 {
+        if cell <= 0 {
+            return v.min(max);
+        }
+        let n = ((v - base) as f32 / cell as f32).round().max(1.0) as i32;
+        let mut s = base + n * cell;
+        while s > max && n > 1 && s - cell >= base + cell {
+            s -= cell;
+        }
+        if s > max { v.min(max) } else { s }
+    }
+}
+
+/// Everything a resize needs to stay valid.
+#[derive(Debug, Clone)]
+pub struct ResizeLimits<'a> {
+    pub min: crate::geometry::Size,
+    /// Monitor work area.
+    pub bounds: Rect,
+    pub others: &'a [Rect],
+    /// Minimum gap to other panels.
+    pub gap: i32,
+    /// Snap the size to whole cells.
+    pub grid: Option<SizeGrid>,
+}
+
 /// New rectangle for a resize that moves the right and/or bottom edge by (dx, dy) from `start`.
-/// Respects the minimum size, stays inside `bounds` (monitor work area) and stops at other
-/// panels instead of overlapping them.
-#[allow(clippy::too_many_arguments)]
-pub fn constrain_resize(
-    start: Rect,
-    right: bool,
-    bottom: bool,
-    dx: i32,
-    dy: i32,
-    min: crate::geometry::Size,
-    bounds: Rect,
-    others: &[Rect],
-) -> Rect {
-    let mut w = if right { (start.w + dx).max(min.w) } else { start.w };
-    let mut h = if bottom { (start.h + dy).max(min.h) } else { start.h };
-    w = w.min(bounds.right() - start.x).max(min.w.min(start.w));
-    h = h.min(bounds.bottom() - start.y).max(min.h.min(start.h));
-    // Stop the right edge at panels beside us (vertical overlap with the candidate).
+/// Respects the minimum size, stays inside `bounds` (monitor work area), stops `gap` px before
+/// other panels and (optionally) snaps to whole icon rows/columns.
+pub fn constrain_resize(start: Rect, right: bool, bottom: bool, dx: i32, dy: i32, l: &ResizeLimits<'_>) -> Rect {
+    // Largest allowed size.
+    let mut max_w = l.bounds.right() - start.x;
+    let mut max_h = l.bounds.bottom() - start.y;
+    let want_w = if right { (start.w + dx).max(l.min.w) } else { start.w };
+    let want_h = if bottom { (start.h + dy).max(l.min.h) } else { start.h };
     if right {
-        for o in others {
-            let v_overlap = start.y < o.bottom() && o.y < start.y + h;
+        for o in l.others {
+            let v_overlap = start.y < o.bottom() + l.gap && o.y - l.gap < start.y + want_h.max(start.h);
             if v_overlap && o.x >= start.right() {
-                w = w.min(o.x - PANEL_GAP - start.x);
+                max_w = max_w.min(o.x - l.gap - start.x);
             }
         }
     }
     if bottom {
-        for o in others {
-            let h_overlap = start.x < o.right() && o.x < start.x + w;
+        for o in l.others {
+            let h_overlap = start.x < o.right() + l.gap && o.x - l.gap < start.x + want_w.max(start.w);
             if h_overlap && o.y >= start.bottom() {
-                h = h.min(o.y - PANEL_GAP - start.y);
+                max_h = max_h.min(o.y - l.gap - start.y);
             }
         }
     }
+    let mut w = if right { want_w.min(max_w).max(l.min.w.min(start.w)) } else { start.w };
+    let mut h = if bottom { want_h.min(max_h).max(l.min.h.min(start.h)) } else { start.h };
+    if let Some(g) = l.grid {
+        if right {
+            w = SizeGrid::snap(w, g.base.w, g.cell.w, max_w.max(w));
+        }
+        if bottom {
+            h = SizeGrid::snap(h, g.base.h, g.cell.h, max_h.max(h));
+        }
+    }
     let r = Rect::new(start.x, start.y, w.max(1), h.max(1));
-    if others.iter().any(|o| o.intersects(&r)) { start } else { r }
+    if l.others.iter().any(|o| o.intersects(&r)) { start } else { r }
 }
 
 /// True if `r` lies inside `bounds` and does not overlap any of `others`.
 pub fn placement_ok(r: Rect, bounds: Rect, others: &[Rect]) -> bool {
+    spaced_ok(r, bounds, others, 0)
+}
+
+/// True if `r` lies inside `bounds` and keeps at least `gap` px to every rect in `others`.
+pub fn spaced_ok(r: Rect, bounds: Rect, others: &[Rect], gap: i32) -> bool {
     r.x >= bounds.x
         && r.y >= bounds.y
         && r.right() <= bounds.right()
         && r.bottom() <= bounds.bottom()
-        && !others.iter().any(|o| o.intersects(&r))
+        && !others.iter().any(|o| grown(o, gap).intersects(&r))
+}
+
+/// Panel snapping while dragging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapConfig {
+    /// Gap kept to neighbours and screen edges.
+    pub spacing: i32,
+    /// Grid step used when no edge is near (0 = no grid).
+    pub grid: i32,
+    /// How close (px) an edge must be to snap.
+    pub threshold: i32,
+}
+
+impl SnapConfig {
+    pub fn new(spacing: i32) -> Self {
+        Self { spacing, grid: spacing.max(4), threshold: 18 }
+    }
+}
+
+/// Candidate positions on one axis for a panel `[pos, pos+len)`; `cross` = the panel's extent on
+/// the other axis, `others` = (start, end, cross_start, cross_end) of every other panel.
+fn axis_candidates(
+    len: i32,
+    lo: i32,
+    hi: i32,
+    cross: (i32, i32),
+    others: &[(i32, i32, i32, i32)],
+    c: &SnapConfig,
+) -> Vec<i32> {
+    let mut v = vec![lo + c.spacing, hi - c.spacing - len];
+    let reach = c.spacing + 3 * c.threshold;
+    for &(a0, a1, b0, b1) in others {
+        v.push(a0); // align left/top edges
+        v.push(a1 - len); // align right/bottom edges
+        if b0 < cross.1 + reach && cross.0 < b1 + reach {
+            v.push(a1 + c.spacing); // just after the neighbour
+            v.push(a0 - c.spacing - len); // just before it
+        }
+    }
+    v
+}
+
+fn snap_axis(pos: i32, cands: &[i32], lo: i32, c: &SnapConfig) -> i32 {
+    if let Some(&best) = cands.iter().filter(|v| (**v - pos).abs() <= c.threshold).min_by_key(|v| (**v - pos).abs()) {
+        return best;
+    }
+    if c.grid > 1 {
+        let n = ((pos - lo - c.spacing) as f32 / c.grid as f32).round() as i32;
+        return lo + c.spacing + n * c.grid;
+    }
+    pos
+}
+
+/// Snap a dragged panel: to screen edges (at `spacing`), to the edges of other panels (aligned, or
+/// exactly `spacing` beside them), otherwise to the grid. Overlaps are resolved on drop.
+pub fn snap_move(r: Rect, bounds: Rect, others: &[Rect], c: &SnapConfig) -> Rect {
+    let ox: Vec<_> = others.iter().map(|o| (o.x, o.right(), o.y, o.bottom())).collect();
+    let oy: Vec<_> = others.iter().map(|o| (o.y, o.bottom(), o.x, o.right())).collect();
+    let cx = axis_candidates(r.w, bounds.x, bounds.right(), (r.y, r.bottom()), &ox, c);
+    let cy = axis_candidates(r.h, bounds.y, bounds.bottom(), (r.x, r.right()), &oy, c);
+    let x = snap_axis(r.x, &cx, bounds.x, c);
+    let y = snap_axis(r.y, &cy, bounds.y, c);
+    Rect::new(x, y, r.w, r.h).clamp_into(&bounds)
+}
+
+/// The valid position (inside `bounds`, `gap` to all `others`) nearest to `r`, preferring tidy
+/// spots (aligned with / exactly beside other panels, at the screen margin).
+pub fn nearest_free(r: Rect, bounds: Rect, others: &[Rect], gap: i32) -> Option<Rect> {
+    let c = SnapConfig::new(gap);
+    let ox: Vec<_> = others.iter().map(|o| (o.x, o.right(), o.y, o.bottom())).collect();
+    let oy: Vec<_> = others.iter().map(|o| (o.y, o.bottom(), o.x, o.right())).collect();
+    let far = (bounds.w + bounds.h, bounds.w + bounds.h);
+    let mut xs = axis_candidates(r.w, bounds.x, bounds.right(), far, &ox, &c);
+    let mut ys = axis_candidates(r.h, bounds.y, bounds.bottom(), far, &oy, &c);
+    // `far` disables the "beside" candidates; add them for every panel (any position works here).
+    for o in others {
+        xs.extend([o.right() + gap, o.x - gap - r.w]);
+        ys.extend([o.bottom() + gap, o.y - gap - r.h]);
+    }
+    xs.push(r.x);
+    ys.push(r.y);
+    let dist = |c: &Rect| ((c.x - r.x) as i64).pow(2) + ((c.y - r.y) as i64).pow(2);
+    let mut best: Option<Rect> = None;
+    for &x in &xs {
+        for &y in &ys {
+            let cand = Rect::new(x, y, r.w, r.h);
+            if spaced_ok(cand, bounds, others, gap) && best.is_none_or(|b| dist(&cand) < dist(&b)) {
+                best = Some(cand);
+            }
+        }
+    }
+    if best.is_some() {
+        return best;
+    }
+    // Fallback: coarse scan.
+    let step = 8;
+    let mut y = bounds.y;
+    while y + r.h <= bounds.bottom() {
+        let mut x = bounds.x;
+        while x + r.w <= bounds.right() {
+            let cand = Rect::new(x, y, r.w, r.h);
+            if spaced_ok(cand, bounds, others, gap) && best.is_none_or(|b| dist(&cand) < dist(&b)) {
+                best = Some(cand);
+            }
+            x += step;
+        }
+        y += step;
+    }
+    best
 }
 
 #[cfg(test)]
@@ -384,20 +548,75 @@ mod tests {
         let bounds = Rect::new(0, 0, 2000, 1000);
         let start = Rect::new(100, 100, 400, 300);
         let others = [Rect::new(600, 120, 300, 300), Rect::new(100, 600, 300, 200)];
-        // grow right: stops before the neighbour at x=600
-        let r = constrain_resize(start, true, false, 1000, 0, min, bounds, &others);
-        assert_eq!(r, Rect::new(100, 100, 600 - PANEL_GAP - 100, 300));
+        let l = ResizeLimits { min, bounds, others: &others, gap: 16, grid: None };
+        // grow right: stops `gap` before the neighbour at x=600
+        let r = constrain_resize(start, true, false, 1000, 0, &l);
+        assert_eq!(r, Rect::new(100, 100, 600 - 16 - 100, 300));
         // grow down: stops before the panel below at y=600
-        let r = constrain_resize(start, false, true, 0, 900, min, bounds, &others);
-        assert_eq!(r.h, 600 - PANEL_GAP - 100);
+        let r = constrain_resize(start, false, true, 0, 900, &l);
+        assert_eq!(r.h, 600 - 16 - 100);
         // shrink below minimum
-        let r = constrain_resize(start, true, true, -1000, -1000, min, bounds, &others);
+        let r = constrain_resize(start, true, true, -1000, -1000, &l);
         assert_eq!((r.w, r.h), (min.w, min.h));
         // out of bounds
-        let r = constrain_resize(Rect::new(1800, 800, 150, 150), true, true, 500, 500, min, bounds, &[]);
+        let l2 = ResizeLimits { others: &[], ..l.clone() };
+        let r = constrain_resize(Rect::new(1800, 800, 150, 150), true, true, 500, 500, &l2);
         assert_eq!((r.right(), r.bottom()), (2000, 1000));
         assert!(placement_ok(Rect::new(100, 100, 400, 300), bounds, &others));
         assert!(!placement_ok(Rect::new(500, 100, 400, 300), bounds, &others));
         assert!(!placement_ok(Rect::new(1900, 100, 400, 300), bounds, &[]));
+        // spacing: 10 px apart is fine without a gap, too close with 16
+        assert!(spaced_ok(Rect::new(190, 600, 100, 100), bounds, &[Rect::new(0, 600, 180, 100)], 0));
+        assert!(!spaced_ok(Rect::new(190, 600, 100, 100), bounds, &[Rect::new(0, 600, 180, 100)], 16));
+    }
+
+    #[test]
+    fn resize_snaps_to_whole_icon_cells() {
+        let m = Metrics { icon_cell: Size::new(91, 98), title_height: 30, padding: 12, ..Metrics::default() };
+        let grid = SizeGrid::icons(&m);
+        assert_eq!(grid.size(5, 2), Size::new(24 + 455, 54 + 196));
+        let bounds = Rect::new(0, 0, 3000, 1400);
+        let start = Rect::new(100, 100, 479, 250);
+        let l = ResizeLimits { min: min_panel_size(&m), bounds, others: &[], gap: 16, grid: Some(grid) };
+        // +40 px is less than half a cell: stays at 5 columns; +50 rounds to 6
+        assert_eq!(constrain_resize(start, true, false, 40, 0, &l).w, 479);
+        assert_eq!(constrain_resize(start, true, false, 50, 0, &l).w, 570);
+        assert_eq!(constrain_resize(start, false, true, 0, 60, &l).h, 348);
+        // a neighbour 100 px to the right: rounding up would cross it, so round down
+        let others = [Rect::new(100 + 479 + 100, 100, 200, 200)];
+        let l = ResizeLimits { others: &others, ..l };
+        let r = constrain_resize(start, true, false, 80, 0, &l);
+        assert!(r.right() + 16 <= others[0].x, "{r:?}");
+        assert_eq!(r.w, 479);
+    }
+
+    #[test]
+    fn snapping_aligns_and_keeps_spacing() {
+        let bounds = Rect::new(0, 0, 5120, 1392);
+        let a = Rect::new(116, 20, 479, 250);
+        let c = SnapConfig::new(16);
+        // dragged close to the right of `a`, slightly lower: snaps beside it, top aligned
+        let r = snap_move(Rect::new(a.right() + 25, 27, 300, 250), bounds, &[a], &c);
+        assert_eq!((r.x, r.y), (a.right() + 16, 20));
+        // dragged below `a`, a bit off: left edges aligned, exactly 16 px below
+        let r = snap_move(Rect::new(120, a.bottom() + 9, 300, 250), bounds, &[a], &c);
+        assert_eq!((r.x, r.y), (116, a.bottom() + 16));
+        // near the screen corner: margin = spacing
+        let r = snap_move(Rect::new(5120 - 300 - 10, 5, 300, 200), bounds, &[], &c);
+        assert_eq!((r.x, r.y), (5120 - 16 - 300, 16));
+        // free area: grid of 16 from the margin
+        let r = snap_move(Rect::new(2007, 803, 300, 200), bounds, &[a], &c);
+        assert_eq!(((r.x - 16) % 16, (r.y - 16) % 16), (0, 0));
+    }
+
+    #[test]
+    fn nearest_free_resolves_overlap_tidily() {
+        let bounds = Rect::new(0, 0, 2000, 1000);
+        let a = Rect::new(100, 100, 400, 300);
+        // dropped overlapping `a` slightly to the right: moved to just beside it
+        let r = nearest_free(Rect::new(450, 120, 300, 200), bounds, &[a], 16).unwrap();
+        assert!(spaced_ok(r, bounds, &[a], 16));
+        assert_eq!(r.x, a.right() + 16);
+        assert!(nearest_free(Rect::new(0, 0, 2100, 10), bounds, &[], 16).is_none());
     }
 }

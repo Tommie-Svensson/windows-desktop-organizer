@@ -16,6 +16,23 @@ pub struct Settings {
     pub mcp_enabled: bool,
     /// Loopback port of the MCP server.
     pub mcp_port: u16,
+    /// Menus and dialogs: "dark", "system" (follow Windows) or "light".
+    pub appearance: String,
+    /// Gap kept between groups (px).
+    pub panel_spacing: i32,
+    /// Snap groups to screen edges, neighbours and a grid while moving; resize in whole icon cells.
+    pub snap_panels: bool,
+}
+
+impl Settings {
+    pub fn appearance(&self) -> wdo_platform::theme::Appearance {
+        use wdo_platform::theme::Appearance;
+        match self.appearance.as_str() {
+            "system" => Appearance::System,
+            "light" => Appearance::Light,
+            _ => Appearance::Dark,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -25,6 +42,9 @@ impl Default for Settings {
             check_updates: true,
             mcp_enabled: false,
             mcp_port: crate::mcp::DEFAULT_PORT,
+            appearance: "dark".into(),
+            panel_spacing: wdo_core::engine::DEFAULT_SPACING,
+            snap_panels: true,
         }
     }
 }

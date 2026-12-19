@@ -20,13 +20,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::Graphics::Gdi::{MapWindowPoints, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, HTCAPTION, HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
-    PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_APP, WM_CONTEXTMENU,
-    WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETCURSOR, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetParent, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA,
+    LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
+    WM_APP, WM_CONTEXTMENU, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
 };
 use windows_core::{PCWSTR, w};
 
@@ -65,6 +66,58 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 thread_local! {
     /// body HWND -> panel state, for the window procedure (folder views handle their own input).
     static REGISTRY: RefCell<HashMap<isize, Weak<Shared>>> = RefCell::new(HashMap::new());
+}
+
+/// Snapping while a title strip is dragged (set by the app; `None` = off).
+#[derive(Debug, Clone)]
+pub struct SnapContext {
+    pub cfg: wdo_core::engine::SnapConfig,
+    /// Monitor work areas (virtual px).
+    pub work_areas: Vec<Rect>,
+}
+
+thread_local! {
+    static SNAP: RefCell<Option<SnapContext>> = const { RefCell::new(None) };
+    /// Title strip currently in a move loop (0 = none).
+    static MOVING: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Enable/disable and configure snapping of dragged panels.
+pub fn set_snap(ctx: Option<SnapContext>) {
+    SNAP.with(|s| *s.borrow_mut() = ctx);
+}
+
+fn screen_rect_of(sh: &Shared) -> Rect {
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(sh.title, &mut r);
+    }
+    let (w, h) = sh.size.get();
+    Rect::new(r.left, r.top, w, h)
+}
+
+/// Adjust a title strip's proposed position (parent-client coordinates) while it is dragged.
+fn snap_dragged(title: HWND, pos: &mut WINDOWPOS) {
+    let Some(ctx) = SNAP.with(|s| s.borrow().clone()) else { return };
+    let panels: Vec<Rc<Shared>> = REGISTRY.with(|r| r.borrow().values().filter_map(Weak::upgrade).collect());
+    let Some(me) = panels.iter().find(|p| p.title == title) else { return };
+    let (w, h) = me.size.get();
+    let parent = unsafe { GetParent(title) }.unwrap_or_default();
+    let mut pt = [POINT { x: pos.x, y: pos.y }];
+    unsafe {
+        MapWindowPoints(Some(parent), None, &mut pt);
+    }
+    let r = Rect::new(pt[0].x, pt[0].y, w, h);
+    let overlap = |a: &Rect| -> i64 {
+        let x = (r.right().min(a.right()) - r.x.max(a.x)).max(0) as i64;
+        let y = (r.bottom().min(a.bottom()) - r.y.max(a.y)).max(0) as i64;
+        x * y
+    };
+    let Some(bounds) = ctx.work_areas.iter().max_by_key(|a| overlap(a)).copied() else { return };
+    let others: Vec<Rect> = panels.iter().filter(|p| p.title != title).map(|p| screen_rect_of(p)).collect();
+    let s = wdo_core::engine::snap_move(r, bounds, &others, &ctx.cfg);
+    pos.x += s.x - r.x;
+    pos.y += s.y - r.y;
 }
 
 fn shared_for(body: HWND) -> Option<Rc<Shared>> {
@@ -257,6 +310,27 @@ pub fn wheel_at(pt: POINT, delta: i32) -> bool {
     true
 }
 
+/// Hand finished background thumbnails to their folder views (on `WM_APP_THUMBS_READY`).
+pub fn deliver_thumbnails() {
+    let done = portal::take_thumbnails();
+    let mut redraw: Vec<Rc<Shared>> = Vec::new();
+    for d in done {
+        let Some(sh) = shared_for(HWND(d.body as *mut _)) else { continue };
+        let Some(p) = &sh.portal else { continue };
+        let changed = {
+            let Ok(surf) = sh.surfaces.try_borrow() else { continue };
+            let Ok(mut pv) = p.try_borrow_mut() else { continue };
+            pv.accept_thumbnail(d, &surf.body)
+        };
+        if changed && !redraw.iter().any(|r| Rc::ptr_eq(r, &sh)) {
+            redraw.push(sh);
+        }
+    }
+    for sh in redraw {
+        sh.redraw_body();
+    }
+}
+
 /// True if `hwnd` is the body of a folder view.
 pub fn is_portal_body(hwnd: HWND) -> bool {
     shared_for(hwnd).is_some_and(|s| s.portal.is_some())
@@ -277,6 +351,14 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     let is_grip = matches!(role, ROLE_GRIP_RIGHT | ROLE_GRIP_BOTTOM | ROLE_GRIP_CORNER);
     match msg {
         WM_NCHITTEST if role == ROLE_TITLE => return LRESULT(HTCAPTION as isize),
+        WM_ENTERSIZEMOVE if role == ROLE_TITLE => MOVING.with(|m| m.set(hwnd.0 as isize)),
+        WM_WINDOWPOSCHANGING if role == ROLE_TITLE && MOVING.with(Cell::get) == hwnd.0 as isize => {
+            // SAFETY: lParam of WM_WINDOWPOSCHANGING points at a mutable WINDOWPOS.
+            let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+            if pos.flags.0 & SWP_NOMOVE.0 == 0 {
+                snap_dragged(hwnd, pos);
+            }
+        }
         WM_NCLBUTTONDBLCLK if role == ROLE_TITLE => {
             // Also prevents DefWindowProc from "maximizing" the child on a caption double-click.
             post_main(WM_APP_TITLE_RENAME, hwnd);
@@ -300,7 +382,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 post_main(WM_APP_TITLE_MOVED, hwnd);
             }
         }
-        WM_EXITSIZEMOVE if role == ROLE_TITLE => post_main(WM_APP_TITLE_DROPPED, hwnd),
+        WM_EXITSIZEMOVE if role == ROLE_TITLE => {
+            MOVING.with(|m| m.set(0));
+            post_main(WM_APP_TITLE_DROPPED, hwnd);
+        }
         WM_SETCURSOR if is_grip => {
             let id = match role {
                 ROLE_GRIP_RIGHT => IDC_SIZEWE,
@@ -538,6 +623,9 @@ impl Panel {
             let mut pv = p.borrow_mut();
             if pv.cfg != *cfg {
                 let folder_changed = pv.cfg.folder != cfg.folder;
+                if pv.cfg.icon_px != cfg.icon_px {
+                    pv.clear_icons();
+                }
                 pv.cfg = cfg.clone();
                 pv.scroll = 0;
                 pv.reload();

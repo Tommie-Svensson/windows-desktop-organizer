@@ -11,10 +11,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetCursorPos,
-    GetMessageW, IDYES, KillTimer, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
-    WindowFromPoint,
+    GetMessageW, KillTimer, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -33,6 +32,7 @@ use wdo_platform::panel::{
 };
 use wdo_platform::portal::{self, PortalConfig, WM_APP_PORTAL_CHANGED};
 use wdo_platform::render::{GraphicsDevice, Rgba};
+use wdo_platform::theme::Appearance;
 use wdo_platform::tray::{self, MenuItem, TrayIcon, WM_APP_TRAY};
 use wdo_platform::{autostart, mousehook};
 
@@ -72,6 +72,11 @@ const CMD_NEW_GROUP: u32 = 1011;
 const CMD_NEW_PORTAL: u32 = 1012;
 /// Edit group N (index into `doc.groups`) = CMD_EDIT_GROUP + N.
 const CMD_EDIT_GROUP: u32 = 1300;
+const CMD_THEME_BASE: u32 = 3000;
+const CMD_SPACING_BASE: u32 = 3100;
+const CMD_SNAP: u32 = 3200;
+/// Choices for the gap between groups (px).
+const SPACINGS: [i32; 7] = [4, 8, 12, 16, 24, 32, 48];
 /// Save to setup slot N = CMD_SAVE_SETUP + N (N = 1..=5).
 const CMD_SAVE_SETUP: u32 = 1100;
 /// Restore setup slot N = CMD_RESTORE_SETUP + N.
@@ -97,9 +102,35 @@ pub fn data_dir() -> PathBuf {
     base.join("WindowsDesktopOrganizer")
 }
 
+/// Gap between groups (from settings; read by `metrics()`).
+static SPACING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(engine::DEFAULT_SPACING);
+
 /// Metrics matching the previous Fences look (91 px icon pitch).
 pub fn metrics() -> Metrics {
-    Metrics { icon_cell: Size::new(91, 98), title_height: 30, padding: 12, parked_width: 300 }
+    Metrics {
+        icon_cell: Size::new(91, 98),
+        title_height: 30,
+        padding: 12,
+        parked_width: 300,
+        spacing: SPACING.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Folder-view cell size for an icon size (room for two label lines).
+pub fn portal_cell(icon_px: i32, m: &Metrics) -> (i32, i32) {
+    ((icon_px + 28).max(m.icon_cell.w), icon_px + 50)
+}
+
+/// Size grid of a group (resize snapping / "fit to icons").
+fn size_grid(g: &wdo_core::model::Group) -> engine::SizeGrid {
+    let m = metrics();
+    match &g.kind {
+        GroupKind::Icons => engine::SizeGrid::icons(&m),
+        GroupKind::FolderPortal { icon_size, .. } => {
+            let (cw, ch) = portal_cell(*icon_size as i32, &m);
+            engine::SizeGrid { base: Size::new(2 * m.padding, m.title_height + m.padding), cell: Size::new(cw, ch) }
+        }
+    }
 }
 
 struct App {
@@ -196,12 +227,12 @@ fn panel_style(g: &wdo_core::model::Group) -> PanelStyle {
     let m = metrics();
     let fill = Rgba::from_hex(&g.style.color, g.style.opacity).unwrap_or(Rgba(0.2, 0.2, 0.2, g.style.opacity));
     let portal = match &g.kind {
-        GroupKind::FolderPortal { path, sort, show_hidden } => Some(PortalConfig {
+        GroupKind::FolderPortal { path, sort, show_hidden, icon_size } => Some(PortalConfig {
             folder: PathBuf::from(path),
             sort: *sort,
             show_hidden: *show_hidden,
-            cell: (m.icon_cell.w, m.icon_cell.h),
-            icon_px: 48,
+            cell: portal_cell(*icon_size as i32, &m),
+            icon_px: *icon_size as i32,
             padding: m.padding,
             title_h: m.title_height,
         }),
@@ -249,6 +280,7 @@ impl App {
         }
         self.view = None;
         self.display_pending = false;
+        self.apply_snap();
         let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
         if let Err(e) = self.arrange_icons(&ids) {
             tracing::error!(error = %e, "arranging icons failed");
@@ -259,6 +291,49 @@ impl App {
             tracing::warn!(error = %e, "initial icon sync failed");
         }
         Ok(())
+    }
+
+    /// Snapping of dragged groups (settings + current monitors) for the panel windows.
+    fn apply_snap(&self) {
+        let ctx = self.settings.snap_panels.then(|| wpanel::SnapContext {
+            cfg: engine::SnapConfig::new(self.settings.panel_spacing),
+            work_areas: self.topo.monitors.iter().map(|m| m.work_area).collect(),
+        });
+        wpanel::set_snap(ctx);
+    }
+
+    /// Right-click zones (empty space inside icon groups) for the mouse hook.
+    fn update_zones(&self, icons: &[wdo_platform::desktop::DesktopIcon], spacing: Option<Point>) {
+        let Some(host) = &self.host else { return };
+        let m = metrics();
+        // Explorer's clickable item area is its icon spacing, not our (wider) cell.
+        let (iw, ih) = spacing
+            .map(|s| (s.x.clamp(40, m.icon_cell.w), s.y.clamp(40, m.icon_cell.h)))
+            .unwrap_or((m.icon_cell.w, m.icon_cell.h));
+        let zones = self
+            .panels
+            .values()
+            .filter(|(gid, _, collapsed)| {
+                !collapsed && self.doc.group(*gid).is_some_and(|g| g.kind == GroupKind::Icons)
+            })
+            .map(|(_, p, _)| {
+                let r = p.rect();
+                let body = (r.x, r.y + m.title_height, r.right(), r.bottom());
+                let icons = icons
+                    .iter()
+                    .filter(|i| {
+                        i.pos.x >= body.0 - m.icon_cell.w
+                            && i.pos.x < body.2
+                            && i.pos.y >= body.1 - m.icon_cell.h
+                            && i.pos.y < body.3
+                    })
+                    .map(|i| (i.pos.x, i.pos.y, i.pos.x + iw, i.pos.y + ih))
+                    .collect();
+                mousehook::Zone { title: p.title.0 as isize, body, icons }
+            })
+            .collect();
+        tracing::debug!(iw, ih, "right-click zones updated");
+        mousehook::set_zones(host.progman.0 as isize, zones);
     }
 
     fn view(&mut self) -> Result<&DesktopView> {
@@ -318,6 +393,8 @@ impl App {
         }
         // Baseline for the next sync (positions after our own moves).
         let icons = self.view()?.icons()?;
+        let spacing = self.view()?.spacing().ok();
+        self.update_zones(&icons, spacing);
         self.last_count = icons.len() as i32;
         self.known = Some(icons.iter().map(|i| i.parsing_name.to_lowercase()).collect());
         self.last_pos = icons.iter().map(|i| (i.parsing_name.to_lowercase(), i.pos)).collect();
@@ -404,17 +481,28 @@ impl App {
         let key = title.0 as isize;
         let Some((gid, p, collapsed)) = self.panels.get(&key) else { return Ok(()) };
         let (gid, mut rect, collapsed) = (*gid, p.rect(), *collapsed);
-        // Keep groups on-screen (inside the work area) and never overlapping.
+        // Keep groups on-screen (inside the work area), never overlapping and `spacing` apart:
+        // a drop too close to another group moves to the nearest free (tidy) spot.
         let bounds = self.bounds_for(rect);
         rect = rect.clamp_into(&bounds);
-        if !engine::placement_ok(rect, bounds, &self.other_rects(key)) {
-            let back = p.committed();
-            p.set_rect(back)?;
-            tracing::info!("move rejected: groups may not overlap");
-            if let Some(t) = &self.tray {
-                t.notify("Groups can't overlap", "The group was moved back. Drop it on a free area of the desktop.");
+        let gap = self.settings.panel_spacing;
+        let others = self.other_rects(key);
+        if !engine::spaced_ok(rect, bounds, &others, gap) {
+            match engine::nearest_free(rect, bounds, &others, gap) {
+                Some(free) => {
+                    tracing::info!(x = free.x, y = free.y, "drop adjusted to keep the group spacing");
+                    rect = free;
+                }
+                None => {
+                    let back = p.committed();
+                    p.set_rect(back)?;
+                    tracing::info!("move rejected: no free spot");
+                    if let Some(t) = &self.tray {
+                        t.notify("No room there", "The group was moved back. Drop it on a free area of the desktop.");
+                    }
+                    return Ok(());
+                }
             }
-            return Ok(());
         }
         p.set_rect(rect)?;
         p.set_committed(rect);
@@ -435,15 +523,27 @@ impl App {
 
     fn resize_candidate(&self, d: &ResizeDrag) -> Rect {
         let c = cursor_pos();
+        let others = self.other_rects(d.key);
+        let grid = self
+            .panels
+            .get(&d.key)
+            .and_then(|(gid, _, _)| self.doc.group(*gid))
+            .filter(|_| self.settings.snap_panels)
+            .map(size_grid);
+        let limits = engine::ResizeLimits {
+            min: engine::min_panel_size(&metrics()),
+            bounds: self.bounds_for(d.start_rect),
+            others: &others,
+            gap: self.settings.panel_spacing,
+            grid,
+        };
         engine::constrain_resize(
             d.start_rect,
             d.kind.moves_right(),
             d.kind.moves_bottom(),
             c.x - d.start_cursor.x,
             c.y - d.start_cursor.y,
-            engine::min_panel_size(&metrics()),
-            self.bounds_for(d.start_rect),
-            &self.other_rects(d.key),
+            &limits,
         )
     }
 
@@ -649,7 +749,7 @@ impl App {
                 json!({
                     "id": g.id.to_string(),
                     "title": g.title,
-                    "type": match &g.kind { GroupKind::Icons => json!("icons"), GroupKind::FolderPortal { path, .. } => json!({"folder_portal": path}) },
+                    "type": match &g.kind { GroupKind::Icons => json!("icons"), GroupKind::FolderPortal { path, sort, show_hidden, icon_size } => json!({"folder_portal": path, "sort": sort, "show_hidden": show_hidden, "icon_size": icon_size}) },
                     "color": g.style.color,
                     "opacity": g.style.opacity,
                     "monitor": mon.map(|m| if m.friendly_name.is_empty() { m.gdi_name.clone() } else { m.friendly_name.clone() }),
@@ -675,7 +775,9 @@ impl App {
         Ok(json!({
             "coordinates": "group rects are physical pixels relative to the monitor's top-left corner",
             "metrics": {"icon_cell": {"w": m.icon_cell.w, "h": m.icon_cell.h}, "title_height": m.title_height,
-                        "padding": m.padding, "min_group": {"w": min.w, "h": min.h}},
+                        "padding": m.padding, "min_group": {"w": min.w, "h": min.h},
+                        "group_spacing": m.spacing,
+                        "note": "icon group size for C columns x R rows = (2*padding + C*icon_cell.w) x (title_height + 2*padding + R*icon_cell.h); keep group_spacing px between groups"},
             "monitors": monitors,
             "groups": groups,
             "loose_icons": loose,
@@ -751,14 +853,7 @@ impl App {
     }
 
     fn confirm(&self, title: &str, text: &str) -> bool {
-        unsafe {
-            MessageBoxW(
-                Some(self.main),
-                &HSTRING::from(text),
-                &HSTRING::from(title),
-                MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
-            ) == IDYES
-        }
+        wdo_platform::dialogs::confirm(title, text, "Yes", "No")
     }
 
     fn tray_menu(&mut self, anchor: POINT) {
@@ -833,6 +928,33 @@ impl App {
             items.push(MenuItem::item(CMD_MCP_COPY, l));
         }
         items.push(MenuItem::Separator);
+        let app_mode = self.settings.appearance();
+        let spacing_labels: Vec<String> = SPACINGS.iter().map(|s| format!("{s} px")).collect();
+        items.push(MenuItem::Submenu {
+            label: "Appearance",
+            items: vec![
+                MenuItem::disabled("Menus and dialogs"),
+                MenuItem::check(CMD_THEME_BASE, "Dark", app_mode == Appearance::Dark),
+                MenuItem::check(CMD_THEME_BASE + 1, "Follow Windows", app_mode == Appearance::System),
+                MenuItem::check(CMD_THEME_BASE + 2, "Light", app_mode == Appearance::Light),
+                MenuItem::Separator,
+                MenuItem::Submenu {
+                    label: "Space between groups",
+                    items: SPACINGS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            MenuItem::check(
+                                CMD_SPACING_BASE + i as u32,
+                                &spacing_labels[i],
+                                *s == self.settings.panel_spacing,
+                            )
+                        })
+                        .collect(),
+                },
+                MenuItem::check(CMD_SNAP, "Snap groups when moving and resizing", self.settings.snap_panels),
+            ],
+        });
         items.push(MenuItem::item(CMD_REARRANGE, "Re-arrange icons"));
         items.push(MenuItem::item(CMD_OPEN_DATA, "Open data folder"));
         items.push(MenuItem::Separator);
@@ -866,6 +988,22 @@ impl App {
                 self.arrange_icons(&ids).and_then(|_| self.sync_icons())
             }
             CMD_MCP_TOGGLE => self.toggle_mcp(),
+            c if (CMD_THEME_BASE..CMD_THEME_BASE + 3).contains(&c) => {
+                self.settings.appearance = ["dark", "system", "light"][(c - CMD_THEME_BASE) as usize].into();
+                wdo_platform::theme::apply(self.settings.appearance(), Some(self.main));
+                self.settings.save(&data_dir()).context("saving settings")
+            }
+            c if (CMD_SPACING_BASE..CMD_SPACING_BASE + SPACINGS.len() as u32).contains(&c) => {
+                self.settings.panel_spacing = SPACINGS[(c - CMD_SPACING_BASE) as usize];
+                SPACING.store(self.settings.panel_spacing, std::sync::atomic::Ordering::Relaxed);
+                self.apply_snap();
+                self.settings.save(&data_dir()).context("saving settings")
+            }
+            CMD_SNAP => {
+                self.settings.snap_panels = !self.settings.snap_panels;
+                self.apply_snap();
+                self.settings.save(&data_dir()).context("saving settings")
+            }
             CMD_NEW_GROUP => {
                 let c = self.tray_target();
                 self.new_group(c)
@@ -1044,6 +1182,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_PORTAL_CHANGED => {
             wpanel::refresh_portal(HWND(wp.0 as *mut _));
+            return LRESULT(0);
+        }
+        portal::WM_APP_THUMBS_READY => {
+            wpanel::deliver_thumbnails();
             return LRESULT(0);
         }
         WM_APP_TITLE_MOVED => {
@@ -1368,6 +1510,8 @@ pub fn run() -> Result<()> {
         settings.autostart_initialized = true;
         let _ = settings.save(&data_dir());
     }
+    SPACING.store(settings.panel_spacing, std::sync::atomic::Ordering::Relaxed);
+    wdo_platform::theme::apply(settings.appearance(), Some(main));
     let mut app = App {
         store,
         doc,

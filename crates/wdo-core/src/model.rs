@@ -67,7 +67,7 @@ impl PartialEq for ItemRef {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PortalSort {
     #[default]
@@ -90,7 +90,14 @@ pub enum GroupKind {
         sort: PortalSort,
         #[serde(default)]
         show_hidden: bool,
+        /// Icon / thumbnail size in px (32, 48, 96, 160, 256).
+        #[serde(default = "default_icon_size")]
+        icon_size: u32,
     },
+}
+
+pub fn default_icon_size() -> u32 {
+    48
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,6 +263,7 @@ mod tests {
             path: r"C:\Users\x\Downloads".into(),
             sort: PortalSort::Modified,
             show_hidden: false,
+            icon_size: 96,
         };
         d.groups.push(g);
         let s = serde_json::to_string_pretty(&d).unwrap();

@@ -17,6 +17,7 @@ pub mod panel;
 pub mod portal;
 pub mod reg;
 pub mod render;
+pub mod theme;
 pub mod tray;
 
 pub type Result<T> = windows_core::Result<T>;

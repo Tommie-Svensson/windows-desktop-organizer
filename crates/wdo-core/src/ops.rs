@@ -52,6 +52,21 @@ pub enum Op {
         monitor: Option<String>,
         #[serde(default)]
         rect: Option<MonRect>,
+        /// Icon/thumbnail size in px: 32, 48, 96, 160 or 256 (default 48; use 160+ for image folders).
+        #[serde(default)]
+        icon_size: Option<u32>,
+    },
+    /// Change a folder portal: folder, sort order (name/modified/type/size), hidden files, icon size.
+    SetFolderView {
+        group: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        sort: Option<PortalSort>,
+        #[serde(default)]
+        show_hidden: Option<bool>,
+        #[serde(default)]
+        icon_size: Option<u32>,
     },
     RenameGroup {
         group: String,
@@ -181,16 +196,23 @@ pub fn default_group_size(n: usize, m: &Metrics) -> Size {
     Size::new(2 * m.padding + cols as i32 * m.icon_cell.w, m.title_height + 2 * m.padding + rows * m.icon_cell.h)
 }
 
-/// First free spot of `size` inside `bounds` not overlapping `others` (scan in 20 px steps).
-pub fn find_free_rect(bounds: Rect, size: Size, others: &[Rect]) -> Option<Rect> {
-    let step = 20;
-    let mut y = bounds.y + step;
+/// Supported folder-view icon sizes.
+pub const ICON_SIZES: [u32; 5] = [32, 48, 96, 160, 256];
+
+/// Nearest supported icon size.
+pub fn snap_icon_size(v: u32) -> u32 {
+    *ICON_SIZES.iter().min_by_key(|s| s.abs_diff(v)).expect("non-empty")
+}
+
+/// First free spot of `size` inside `bounds` keeping `gap` to `others` (scan in 8 px steps).
+pub fn find_free_rect(bounds: Rect, size: Size, others: &[Rect], gap: i32) -> Option<Rect> {
+    let step = 8;
+    let mut y = bounds.y + gap;
     while y + size.h <= bounds.bottom() {
-        let mut x = bounds.x + step;
+        let mut x = bounds.x + gap;
         while x + size.w <= bounds.right() {
             let r = Rect::new(x, y, size.w, size.h);
-            let grown = Rect::new(r.x - engine::PANEL_GAP * 4, r.y - engine::PANEL_GAP * 4, r.w + 32, r.h + 32);
-            if !others.iter().any(|o| o.intersects(&grown)) {
+            if engine::spaced_ok(r, bounds, others, gap) {
                 return Some(r);
             }
             x += step;
@@ -200,19 +222,23 @@ pub fn find_free_rect(bounds: Rect, size: Size, others: &[Rect]) -> Option<Rect>
     None
 }
 
-/// Free spot of `size` inside `bounds`, not overlapping `others` (with a margin), as close as
-/// possible to `target` (its top-left). Scans in 10 px steps.
-pub fn find_free_rect_near(bounds: Rect, size: Size, others: &[Rect], target: crate::geometry::Point) -> Option<Rect> {
-    let step = 10;
-    let margin = 12;
+/// Free spot of `size` inside `bounds`, keeping `margin` to `others`, as close as possible to
+/// `target` (its top-left). Scans in 8 px steps.
+pub fn find_free_rect_near(
+    bounds: Rect,
+    size: Size,
+    others: &[Rect],
+    target: crate::geometry::Point,
+    margin: i32,
+) -> Option<Rect> {
+    let step = 8;
     let mut best: Option<(i64, Rect)> = None;
     let mut y = bounds.y + margin;
     while y + size.h <= bounds.bottom() - margin / 2 {
         let mut x = bounds.x + margin;
         while x + size.w <= bounds.right() - margin / 2 {
             let r = Rect::new(x, y, size.w, size.h);
-            let grown = Rect::new(r.x - margin, r.y - margin, r.w + 2 * margin, r.h + 2 * margin);
-            if !others.iter().any(|o| o.intersects(&grown)) {
+            if engine::spaced_ok(r, bounds, others, margin) {
                 let d = ((x - target.x) as i64).pow(2) + ((y - target.y) as i64).pow(2);
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, r));
@@ -270,6 +296,7 @@ pub fn apply(
     if resolved.source != engine::ResolveSource::Exact {
         engine::adopt(doc, topo, &resolved);
     }
+    let before = current_rects(doc, topo, m);
     for (index, op) in ops.iter().enumerate() {
         let name = serde_json::to_value(op).ok().and_then(|v| v["op"].as_str().map(String::from)).unwrap_or_default();
         let bad = |msg: String| OpError::Invalid { index, op: name.clone(), msg };
@@ -292,7 +319,7 @@ pub fn apply(
                     Some(r) => check_fits(mon, *r).map_err(bad)?,
                     None => {
                         let others: Vec<Rect> = current_rects(doc, topo, m).into_iter().map(|(_, r)| r).collect();
-                        find_free_rect(mon.work_area, default_group_size(its.len(), m), &others)
+                        find_free_rect(mon.work_area, default_group_size(its.len(), m), &others, m.spacing)
                             .ok_or_else(|| bad("no free space on that monitor; give a rect or shrink groups".into()))?
                     }
                 };
@@ -303,14 +330,19 @@ pub fn apply(
                 }
                 rep.applied.push(format!("created group {title:?} with {} items", its.len()));
             }
-            Op::CreateFolderPortal { title, path, color, monitor, rect } => {
+            Op::CreateFolderPortal { title, path, color, monitor, rect, icon_size } => {
                 if find_group(doc, title).is_some() {
                     return Err(bad(format!("a group named {title:?} already exists")));
                 }
                 let mon =
                     find_monitor(topo, monitor.as_deref()).ok_or_else(|| bad(format!("no monitor {monitor:?}")))?;
                 let mut g = Group::new_icons(title.clone());
-                g.kind = GroupKind::FolderPortal { path: path.clone(), sort: PortalSort::Modified, show_hidden: false };
+                g.kind = GroupKind::FolderPortal {
+                    path: path.clone(),
+                    sort: PortalSort::Modified,
+                    show_hidden: false,
+                    icon_size: icon_size.map(snap_icon_size).unwrap_or_else(crate::model::default_icon_size),
+                };
                 if let Some(c) = color {
                     g.style.color = parse_color(c).ok_or_else(|| bad(format!("bad colour {c:?}")))?;
                 }
@@ -321,12 +353,32 @@ pub fn apply(
                     Some(r) => check_fits(mon, *r).map_err(bad)?,
                     None => {
                         let others: Vec<Rect> = current_rects(doc, topo, m).into_iter().map(|(_, r)| r).collect();
-                        find_free_rect(mon.work_area, default_group_size(12, m), &others)
+                        find_free_rect(mon.work_area, default_group_size(12, m), &others, m.spacing)
                             .ok_or_else(|| bad("no free space on that monitor".into()))?
                     }
                 };
                 engine::capture_group(doc, topo, gid, r, false);
                 rep.applied.push(format!("created folder portal {title:?} -> {path}"));
+            }
+            Op::SetFolderView { group: g, path, sort, show_hidden, icon_size } => {
+                let gid = group(doc, g)?;
+                let grp = doc.group_mut(gid).expect("found");
+                let GroupKind::FolderPortal { path: p, sort: s, show_hidden: h, icon_size: i } = &mut grp.kind else {
+                    return Err(bad(format!("{g:?} is not a folder view")));
+                };
+                if let Some(v) = path {
+                    *p = v.clone();
+                }
+                if let Some(v) = sort {
+                    *s = *v;
+                }
+                if let Some(v) = show_hidden {
+                    *h = *v;
+                }
+                if let Some(v) = icon_size {
+                    *i = snap_icon_size(*v);
+                }
+                rep.applied.push(format!("updated folder view {g:?}"));
             }
             Op::RenameGroup { group: g, title } => {
                 let gid = group(doc, g)?;
@@ -447,7 +499,7 @@ pub fn apply(
                 let rows = rows.unwrap_or(3).clamp(1, 8) as usize;
                 let rows = rows.min(ids.len());
                 let cols = ids.len().div_ceil(rows);
-                let (gap, margin) = (24, 40);
+                let (gap, margin) = (m.spacing.max(4), m.spacing.max(16));
                 let wa = mon.work_area;
                 let cw = (wa.w - 2 * margin - (cols as i32 - 1) * gap) / cols as i32;
                 let rh = (wa.h - 2 * margin - (rows as i32 - 1) * gap) / rows as i32;
@@ -470,7 +522,35 @@ pub fn apply(
         }
     }
     validate(doc, topo, m)?;
+    check_spacing(&before, doc, topo, m)?;
     Ok(rep)
+}
+
+/// Groups this batch moved, resized or created must keep `m.spacing` to all other groups
+/// (untouched existing groups are not re-checked against each other).
+fn check_spacing(before: &[(GroupId, Rect)], doc: &Document, topo: &Topology, m: &Metrics) -> Result<(), OpError> {
+    if m.spacing <= 0 {
+        return Ok(());
+    }
+    let after = current_rects(doc, topo, m);
+    let title = |id: GroupId| doc.group(id).map(|g| g.title.clone()).unwrap_or_default();
+    for (a, ra) in &after {
+        if before.iter().any(|(b, rb)| b == a && rb == ra) {
+            continue; // unchanged
+        }
+        for (b, rb) in after.iter().filter(|(b, _)| b != a) {
+            if engine::grown(rb, m.spacing).intersects(ra) {
+                return Err(OpError::Layout(format!(
+                    "groups {:?} and {:?} are closer than the panel spacing ({} px); leave at least {} px between groups",
+                    title(*a),
+                    title(*b),
+                    m.spacing,
+                    m.spacing
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// All visible groups must lie inside their monitor's work area and must not overlap.
@@ -563,12 +643,12 @@ mod tests {
     fn free_rect_near_target() {
         let bounds = Rect::new(0, 0, 1000, 800);
         let others = [Rect::new(0, 0, 600, 400)];
-        let r =
-            find_free_rect_near(bounds, Size::new(200, 150), &others, crate::geometry::Point::new(100, 100)).unwrap();
+        let r = find_free_rect_near(bounds, Size::new(200, 150), &others, crate::geometry::Point::new(100, 100), 12)
+            .unwrap();
         assert!(!r.intersects(&others[0]));
         assert!(r.x >= 612 || r.y >= 412, "{r:?}");
         assert!(r.x < 700 && r.y < 150 || r.y < 450 && r.x < 150, "should be close to the target: {r:?}");
-        assert!(find_free_rect_near(bounds, Size::new(2000, 10), &[], crate::geometry::Point::new(0, 0)).is_none());
+        assert!(find_free_rect_near(bounds, Size::new(2000, 10), &[], crate::geometry::Point::new(0, 0), 12).is_none());
     }
 
     #[test]

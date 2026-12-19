@@ -2095,7 +2095,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "schemars",
  "serde",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
  "tracing",

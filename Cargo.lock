@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-app"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "wdo-platform"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "thiserror",
  "tracing",

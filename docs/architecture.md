@@ -28,5 +28,12 @@ logs/                  rolling logs (planned)
 ```
 
 ## Known platform risks (spikes)
-- **Desktop host on Windows 11 24H2+/26H2.** Progman has `WS_EX_NOREDIRECTIONBITMAP`, so child content must be presented through DirectComposition. Candidates: a layered child of Progman between DefView and WorkerW, or a bottom-most top-level window.
-- **Icon positioning.** Reading works on build 26300. While the Fences hook DLL is loaded in Explorer, `SelectAndPositionItems` writes don't stick (to be re-tested after an Explorer restart without Fences).
+- **Desktop host: verified on build 26300.** `diag panel-spike --mode child --raise`:
+  - Send `0x052C` to Progman so Explorer creates the wallpaper `WorkerW` and draws DefView transparent.
+  - Create a `WS_EX_LAYERED` child of Progman with `SetLayeredWindowAttributes(alpha=255)`, z-ordered directly below `SHELLDLL_DefView`, and draw it with D2D into a DirectComposition swap chain. It renders **behind the icons** and survives Show Desktop.
+  - The **title strip** is a second layered child placed *above* DefView, so it receives mouse input (`HTCAPTION` drag). Clicks on the body go to Explorer's `SysListView32`, which keeps native icon behaviour.
+  - Requires the embedded app manifest (`supportedOS` Win8+): without it `CreateWindowEx` of a layered child fails with `ERROR_INVALID_HANDLE`.
+  - Without the raise, DefView paints the wallpaper opaquely and hides anything below it.
+  - Top-level `HWND_BOTTOM` windows draw *over* the icons, so they're rejected for group bodies.
+- **Icon positioning: verified.** `SelectAndPositionItems` works once auto-arrange and align-to-grid are off (`FWF_AUTOARRANGE|FWF_SNAPTOGRID`). With Fences enabled the writes are swallowed.
+- **Still open:** recreating windows after an Explorer restart (`TaskbarCreated`); our thread's input queue is attached to Explorer's (keep the UI thread responsive); icons without an alpha channel show black squares on top of panels.

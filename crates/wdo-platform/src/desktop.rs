@@ -122,9 +122,10 @@ impl DesktopView {
         Ok(self.folder_flags()?.0 & FWF_SNAPTOGRID.0 != 0)
     }
 
-    /// Turn off auto-arrange and align-to-grid; required for free positioning.
-    pub fn disable_auto_arrange(&self) -> crate::Result<()> {
-        unsafe { self.view.SetCurrentFolderFlags((FWF_AUTOARRANGE.0 | FWF_SNAPTOGRID.0) as u32, 0) }
+    /// Turn auto-arrange and align-to-grid on/off together (off is required for free positioning).
+    pub fn set_auto_arrange(&self, on: bool) -> crate::Result<()> {
+        let mask = (FWF_AUTOARRANGE.0 | FWF_SNAPTOGRID.0) as u32;
+        unsafe { self.view.SetCurrentFolderFlags(mask, if on { mask } else { 0 }) }
     }
 
     /// Move icons to virtual-screen positions. Items are matched by index from [`Self::icons`].

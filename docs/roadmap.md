@@ -7,8 +7,9 @@
 - [ ] First tagged release `v0.1.0` to prove install → update → data kept
 
 ## M1: Spikes (de-risk)
-- [ ] Icon positioning with `SelectAndPositionItems` on 26H2 without Fences loaded
-- [ ] Desktop host: translucent Direct2D/DirectComposition panel at desktop level. Must survive Win+D, Explorer restart, DPI change, and monitor hot-plug.
+- [x] Icon positioning with `SelectAndPositionItems` on 26H2 (requires auto-arrange off; Fences must be disabled)
+- [x] Desktop host: translucent D2D/DirectComposition panel behind icons (layered child of Progman under DefView, after the raise). Survives Show Desktop. Title strip above DefView takes mouse input.
+- [ ] Explorer restart recovery, DPI change, monitor hot-plug (part of M2 host implementation)
 - [ ] Display-change watcher with debounce. Log Sunshine VDD connect/disconnect and sleep/wake.
 
 ## M2: First usable release

@@ -34,6 +34,24 @@ enum Diag {
         /// Display name of the icon to nudge.
         name: String,
     },
+    /// Turn Explorer's desktop "Auto arrange icons" + "Align icons to grid" on or off.
+    AutoArrange {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Desktop-host spike: show a translucent panel at desktop level and print diagnostics.
+    PanelSpike {
+        #[arg(long, value_parser = ["child", "toplevel"], default_value = "child")]
+        mode: String,
+        /// x,y,w,h in virtual-screen pixels
+        #[arg(long, default_value = "40,40,480,320", value_delimiter = ',', num_args = 4)]
+        rect: Vec<i32>,
+        #[arg(long, default_value_t = 20)]
+        secs: u64,
+        /// Send 0x052C to Progman first (creates the wallpaper WorkerW, as wallpaper engines do).
+        #[arg(long)]
+        raise: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -46,6 +64,26 @@ fn main() -> Result<()> {
         Some(Cmd::Diag { what: Diag::Monitors { json } }) => diag_monitors(json),
         Some(Cmd::Diag { what: Diag::Icons }) => diag_icons(),
         Some(Cmd::Diag { what: Diag::NudgeTest { name } }) => diag_nudge(&name),
+        Some(Cmd::Diag { what: Diag::AutoArrange { state } }) => {
+            let _com = ComApartment::sta()?;
+            let view = DesktopView::open()?;
+            view.set_auto_arrange(state == "on")?;
+            println!("auto-arrange={} snap-to-grid={}", view.auto_arrange()?, view.snap_to_grid()?);
+            Ok(())
+        }
+        Some(Cmd::Diag { what: Diag::PanelSpike { mode, rect, secs, raise } }) => {
+            use wdo_platform::host::{SpikeMode, run_spike};
+            let _com = ComApartment::ole()?;
+            let mode = if mode == "toplevel" { SpikeMode::TopLevel } else { SpikeMode::Child };
+            let r = windows::Win32::Foundation::RECT {
+                left: rect[0],
+                top: rect[1],
+                right: rect[0] + rect[2],
+                bottom: rect[1] + rect[3],
+            };
+            run_spike(mode, r, secs, raise)?;
+            Ok(())
+        }
         None => {
             println!("The desktop organizer UI is not implemented yet. Try `diag monitors` or `diag icons`.");
             Ok(())

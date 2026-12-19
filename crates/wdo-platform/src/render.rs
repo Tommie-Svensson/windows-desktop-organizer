@@ -1,0 +1,207 @@
+//! Direct2D drawing into a DirectComposition swap chain bound to one HWND.
+//!
+//! On Windows 11 24H2+ the desktop host (`Progman`) has `WS_EX_NOREDIRECTIONBITMAP`, so GDI /
+//! `UpdateLayeredWindow` content of child windows is not shown; DirectComposition is.
+
+use std::mem::ManuallyDrop;
+
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory,
+    IDWriteTextFormat,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+    IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+};
+use windows_core::{Interface, w};
+
+/// Straight (non-premultiplied) RGBA colour.
+#[derive(Debug, Clone, Copy)]
+pub struct Rgba(pub f32, pub f32, pub f32, pub f32);
+
+impl Rgba {
+    /// Parse `#RRGGBB` with a separate alpha.
+    pub fn from_hex(hex: &str, a: f32) -> Option<Self> {
+        let h = hex.trim_start_matches('#');
+        if h.len() != 6 {
+            return None;
+        }
+        let v = u32::from_str_radix(h, 16).ok()?;
+        let c = |s: u32| ((v >> s) & 0xff) as f32 / 255.0;
+        Some(Rgba(c(16), c(8), c(0), a))
+    }
+    fn d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 }
+    }
+}
+
+/// A DirectComposition-backed drawing surface for one window.
+pub struct CompositionSurface {
+    _d3d: ID3D11Device,
+    swap: IDXGISwapChain1,
+    dc: ID2D1DeviceContext,
+    dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    text: IDWriteTextFormat,
+    width: u32,
+    height: u32,
+}
+
+impl CompositionSurface {
+    pub fn new(hwnd: HWND, width: u32, height: u32) -> crate::Result<Self> {
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let d3d = d3d.expect("D3D11CreateDevice returned no device");
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width.max(1),
+                Height: height.max(1),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: DXGI_SWAP_CHAIN_FLAG(0).0 as u32,
+                ..Default::default()
+            };
+            let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
+
+            let d2f: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
+            let d2dev = d2f.CreateDevice(&dxgi)?;
+            let dc = d2dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let text = dw.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                15.0,
+                w!("en-us"),
+            )?;
+            text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+            let s = Self { _d3d: d3d, swap, dc, dcomp, _target: target, _visual: visual, text, width, height };
+            s.bind_target()?;
+            Ok(s)
+        }
+    }
+
+    fn bind_target(&self) -> crate::Result<()> {
+        unsafe {
+            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let bmp = self.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+            self.dc.SetTarget(&bmp);
+        }
+        Ok(())
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Draw a group panel: rounded translucent body, optional title strip with text.
+    pub fn draw_panel(
+        &self,
+        fill: Rgba,
+        title_bar: Option<(Rgba, f32)>,
+        title: &str,
+        radius: f32,
+    ) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let body = self.dc.CreateSolidColorBrush(&fill.d2d(), None)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &body);
+            let edge = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.18 }, None)?;
+            self.dc.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+            let mut text_rect = D2D_RECT_F { left: 12.0, top: 0.0, right: w - 12.0, bottom: h.min(32.0) };
+            if let Some((bar, bar_h)) = title_bar {
+                let b = self.dc.CreateSolidColorBrush(&bar.d2d(), None)?;
+                let bar_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: bar_h },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.dc.FillRoundedRectangle(&bar_rect, &b);
+                text_rect.bottom = bar_h;
+            }
+            if !title.is_empty() {
+                let white = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, None)?;
+                let wide: Vec<u16> = title.encode_utf16().collect();
+                self.dc.DrawText(
+                    &wide,
+                    &self.text,
+                    &text_rect,
+                    &white,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dcomp.Commit()?;
+        }
+        Ok(())
+    }
+}

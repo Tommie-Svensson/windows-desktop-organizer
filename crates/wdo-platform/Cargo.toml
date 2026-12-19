@@ -1,0 +1,16 @@
+[package]
+name = "wdo-platform"
+description = "Windows integration (monitors, desktop icons, shell) for WindowsDesktopOrganizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+wdo-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true

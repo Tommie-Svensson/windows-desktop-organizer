@@ -1,0 +1,32 @@
+# Roadmap
+
+## M0: Foundations ✅ (in progress)
+- [x] Workspace, licences, CI (fmt, clippy, test), Velopack release workflow
+- [x] Core model: monitor keys, topology fingerprint, per-topology placements, resolve (exact/remapped/derived/parked), icon grid, storage + backups
+- [x] Diagnostics: `diag monitors`, `diag icons`
+- [ ] First tagged release `v0.1.0` to prove install → update → data kept
+
+## M1: Spikes (de-risk)
+- [ ] Icon positioning with `SelectAndPositionItems` on 26H2 without Fences loaded
+- [ ] Desktop host: translucent Direct2D/DirectComposition panel at desktop level. Must survive Win+D, Explorer restart, DPI change, and monitor hot-plug.
+- [ ] Display-change watcher with debounce. Log Sunshine VDD connect/disconnect and sleep/wake.
+
+## M2: First usable release
+- [ ] Background app: single instance, tray menu, start with Windows, rolling logs
+- [ ] Group panels: create/rename/delete, move/resize, colour/opacity, title bar, collapse
+- [ ] Drag icons from the desktop into groups (detect icon drops in group areas, re-flow the group)
+- [ ] Apply layout on startup and on topology change; capture changes per topology
+- [ ] Named layouts and backups UI (restore with preview)
+- [ ] Folder portal group (live folder view, open/drag out/context menu)
+- [ ] Settings window (egui)
+- [ ] In-app update check (notify + one-click)
+- [ ] Seed the first layout from the existing Fences arrangement (one-off, local)
+
+## M3: AI
+- [ ] Typed command batch schema (create_group, move_items, …) with validation, diff preview, backup and undo
+- [ ] Optional MCP server (`rmcp`) that starts with the app when enabled
+- [ ] In-app assistant: OpenAI-compatible client (OpenAI, Gemini, OpenRouter, Ollama, LM Studio, custom endpoints) + Anthropic
+
+## M4: Gadgets & extras
+- Rules-based auto-sort, recycle bin, drive space, system monitor, clock, media controls, …
+- Quick-hide, roll-up, tabs; virtual desktop support

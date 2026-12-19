@@ -1,0 +1,9 @@
+/target/
+/dist/
+/Releases/
+**/*.rs.bk
+*.pdb
+.env
+# never commit personal desktop data / exported layouts
+/local/
+*.local.json

@@ -1,0 +1,24 @@
+[package]
+name = "wdo-app"
+description = "WindowsDesktopOrganizer — organise desktop icons into groups with per-monitor-setup layouts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "WindowsDesktopOrganizer"
+path = "src/main.rs"
+
+[dependencies]
+wdo-core.workspace = true
+wdo-platform.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+velopack.workspace = true

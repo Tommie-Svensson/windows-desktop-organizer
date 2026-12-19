@@ -1,0 +1,145 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+use wdo_platform::{com::ComApartment, desktop::DesktopView, dpi, monitors};
+
+#[derive(Parser)]
+#[command(name = "WindowsDesktopOrganizer", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Read-only diagnostics.
+    Diag {
+        #[command(subcommand)]
+        what: Diag,
+    },
+}
+
+#[derive(Subcommand)]
+enum Diag {
+    /// Active display paths and the resulting stable topology fingerprint.
+    Monitors {
+        /// Print the topology as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Desktop icons as Explorer shows them (name, parsing name, position, owning monitor).
+    Icons,
+    /// Write test: move one icon by +40,+40 px, read back, then restore it.
+    NudgeTest {
+        /// Display name of the icon to nudge.
+        name: String,
+    },
+}
+
+fn main() -> Result<()> {
+    // Must run first: handles Velopack install/update/uninstall hooks and exits early for them.
+    velopack::VelopackApp::build().run();
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    dpi::enable_per_monitor_v2();
+    let cli = Cli::parse();
+    match cli.cmd {
+        Some(Cmd::Diag { what: Diag::Monitors { json } }) => diag_monitors(json),
+        Some(Cmd::Diag { what: Diag::Icons }) => diag_icons(),
+        Some(Cmd::Diag { what: Diag::NudgeTest { name } }) => diag_nudge(&name),
+        None => {
+            println!("The desktop organizer UI is not implemented yet. Try `diag monitors` or `diag icons`.");
+            Ok(())
+        }
+    }
+}
+
+fn diag_monitors(json: bool) -> Result<()> {
+    let topo = monitors::current_topology().context("querying display configuration")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&topo)?);
+        return Ok(());
+    }
+    println!("Display paths (CCD):");
+    for p in monitors::display_paths()? {
+        let edid = match (p.edid_manufacture_id, p.edid_product_code) {
+            (Some(m), Some(c)) => format!("{}{:04X}", monitors::edid_vendor(m), c),
+            _ => "-".into(),
+        };
+        println!(
+            "  {:<14} edid={:<8} conn={} tech={} name={:?}\n                 path={}",
+            p.gdi_name, edid, p.connector_instance, p.output_technology, p.friendly_name, p.device_path
+        );
+    }
+    println!("\nTopology:");
+    for m in &topo.monitors {
+        println!(
+            "  {}{}  {:?} dpi={} gdi={} bounds=({},{} {}x{}) work=({},{} {}x{})",
+            if m.primary { "*" } else { " " },
+            m.key,
+            m.friendly_name,
+            m.dpi,
+            m.gdi_name,
+            m.bounds.x,
+            m.bounds.y,
+            m.bounds.w,
+            m.bounds.h,
+            m.work_area.x,
+            m.work_area.y,
+            m.work_area.w,
+            m.work_area.h
+        );
+    }
+    let id = topo.id();
+    println!("\nFingerprint: {}  ({})", id.short_hash(), id);
+    Ok(())
+}
+
+fn diag_icons() -> Result<()> {
+    let _com = ComApartment::sta()?;
+    let topo = monitors::current_topology()?;
+    let view = DesktopView::open().context("opening the desktop folder view")?;
+    let spacing = view.spacing()?;
+    println!(
+        "auto-arrange={} snap-to-grid={} spacing={}x{}",
+        view.auto_arrange()?,
+        view.snap_to_grid()?,
+        spacing.x,
+        spacing.y
+    );
+    let mut icons = view.icons()?;
+    icons.sort_by_key(|i| (i.pos.y, i.pos.x));
+    for i in &icons {
+        let mon = topo
+            .monitors
+            .iter()
+            .find(|m| m.bounds.contains(i.pos))
+            .and_then(|m| m.key.edid_id().map(str::to_string))
+            .unwrap_or_else(|| "off-screen".into());
+        println!("{:>6},{:<5} {:<8} {:<40} {}", i.pos.x, i.pos.y, mon, i.display_name, i.parsing_name);
+    }
+    println!("{} icons", icons.len());
+    Ok(())
+}
+
+fn diag_nudge(name: &str) -> Result<()> {
+    use std::{thread::sleep, time::Duration};
+    let _com = ComApartment::sta()?;
+    let view = DesktopView::open()?;
+    let find = |v: &DesktopView| -> Result<wdo_platform::desktop::DesktopIcon> {
+        v.icons()?.into_iter().find(|i| i.display_name.eq_ignore_ascii_case(name)).context("icon not found")
+    };
+    let icon = find(&view)?;
+    let orig = icon.pos;
+    let target = wdo_core::Point::new(orig.x + 40, orig.y + 40);
+    println!("original {:?}, moving to {:?}", orig, target);
+    view.set_positions(&[(&icon, target)])?;
+    sleep(Duration::from_millis(std::env::var("WDO_NUDGE_HOLD_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(800)));
+    let moved = find(&view)?.pos;
+    println!("read back after move: {:?} ({})", moved, if moved == target { "OK" } else { "MISMATCH" });
+    let icon = find(&view)?;
+    view.set_positions(&[(&icon, orig)])?;
+    sleep(Duration::from_millis(800));
+    let back = find(&view)?.pos;
+    println!("restored: {:?} ({})", back, if back == orig { "OK" } else { "MISMATCH" });
+    Ok(())
+}

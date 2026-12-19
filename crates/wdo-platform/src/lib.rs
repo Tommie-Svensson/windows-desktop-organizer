@@ -1,0 +1,13 @@
+//! Windows integration for WindowsDesktopOrganizer.
+//!
+//! Every function here must be called on a thread that has initialised COM as STA
+//! (see [`com::ComApartment`]) unless documented otherwise.
+
+#![cfg(windows)]
+
+pub mod com;
+pub mod desktop;
+pub mod dpi;
+pub mod monitors;
+
+pub type Result<T> = windows_core::Result<T>;

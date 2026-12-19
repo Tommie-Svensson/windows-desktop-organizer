@@ -22,9 +22,9 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -65,6 +65,8 @@ pub struct CompositionSurface {
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     text: IDWriteTextFormat,
+    title_fmt: IDWriteTextFormat,
+    small: IDWriteTextFormat,
     width: u32,
     height: u32,
 }
@@ -124,8 +126,41 @@ impl CompositionSurface {
                 w!("en-us"),
             )?;
             text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let title_fmt = dw.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                14.0,
+                w!("en-us"),
+            )?;
+            title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let small = dw.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.0,
+                w!("en-us"),
+            )?;
+            small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
-            let s = Self { _d3d: d3d, swap, dc, dcomp, _target: target, _visual: visual, text, width, height };
+            let s = Self {
+                _d3d: d3d,
+                swap,
+                dc,
+                dcomp,
+                _target: target,
+                _visual: visual,
+                text,
+                title_fmt,
+                small,
+                width,
+                height,
+            };
             s.bind_target()?;
             Ok(s)
         }
@@ -152,6 +187,73 @@ impl CompositionSurface {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Group body: rounded translucent rectangle, optional small centred text (e.g. portal hint).
+    pub fn draw_body(&self, fill: Rgba, radius: f32, text: Option<&str>) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let body = self.dc.CreateSolidColorBrush(&fill.d2d(), None)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &body);
+            let edge = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, None)?;
+            self.dc.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+            if let Some(t) = text {
+                let white = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.75 }, None)?;
+                let wide: Vec<u16> = t.encode_utf16().collect();
+                let r = D2D_RECT_F { left: 16.0, top: 40.0, right: w - 16.0, bottom: h - 16.0 };
+                self.dc.DrawText(
+                    &wide,
+                    &self.small,
+                    &r,
+                    &white,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dcomp.Commit()?;
+        }
+        Ok(())
+    }
+
+    /// Group title strip: rounded top, centred title text.
+    pub fn draw_title(&self, fill: Rgba, title: &str, radius: f32) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let b = self.dc.CreateSolidColorBrush(&fill.d2d(), None)?;
+            // round only the top corners: draw a rounded rect taller than the strip, clipped by the surface
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h + radius },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &b);
+            let white = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.97 }, None)?;
+            let wide: Vec<u16> = title.encode_utf16().collect();
+            let r = D2D_RECT_F { left: 12.0, top: 0.0, right: w - 12.0, bottom: h };
+            self.dc.DrawText(
+                &wide,
+                &self.title_fmt,
+                &r,
+                &white,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dcomp.Commit()?;
+        }
+        Ok(())
     }
 
     /// Draw a group panel: rounded translucent body, optional title strip with text.

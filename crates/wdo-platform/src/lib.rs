@@ -10,6 +10,7 @@ pub mod desktop;
 pub mod dpi;
 pub mod host;
 pub mod monitors;
+pub mod panel;
 pub mod render;
 
 pub type Result<T> = windows_core::Result<T>;

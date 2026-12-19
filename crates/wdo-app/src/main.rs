@@ -1,7 +1,27 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use wdo_platform::{com::ComApartment, desktop::DesktopView, dpi, monitors};
+
+/// Log to `%APPDATA%\WindowsDesktopOrganizer\logs\organizer.log.YYYY-MM-DD` (+ stderr).
+fn init_file_logging() -> tracing_appender::non_blocking::WorkerGuard {
+    use tracing_subscriber::prelude::*;
+    let dir = app::data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let (file, guard) = tracing_appender::non_blocking(tracing_appender::rolling::daily(dir, "organizer.log"));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(file))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .init();
+    guard
+}
 
 #[derive(Parser)]
 #[command(name = "WindowsDesktopOrganizer", version, about)]
@@ -12,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Ask the running organizer to exit.
+    Quit,
     /// Read-only diagnostics.
     Diag {
         #[command(subcommand)]
@@ -57,10 +79,21 @@ enum Diag {
 fn main() -> Result<()> {
     // Must run first: handles Velopack install/update/uninstall hooks and exits early for them.
     velopack::VelopackApp::build().run();
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
-    dpi::enable_per_monitor_v2();
+    // Release builds use the GUI subsystem (no console window); re-attach to the parent's console
+    // so CLI subcommands can still print.
+    if std::env::args().len() > 1 {
+        unsafe {
+            let _ =
+                windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS);
+        }
+    }
     let cli = Cli::parse();
+    if cli.cmd.is_some() {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    }
+    dpi::enable_per_monitor_v2();
     match cli.cmd {
+        Some(Cmd::Quit) => app::quit(),
         Some(Cmd::Diag { what: Diag::Monitors { json } }) => diag_monitors(json),
         Some(Cmd::Diag { what: Diag::Icons }) => diag_icons(),
         Some(Cmd::Diag { what: Diag::NudgeTest { name } }) => diag_nudge(&name),
@@ -85,7 +118,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         None => {
-            println!("The desktop organizer UI is not implemented yet. Try `diag monitors` or `diag icons`.");
+            let _log_guard = init_file_logging();
+            if let Err(e) = app::run() {
+                tracing::error!(error = %format!("{e:#}"), "organizer failed");
+                return Err(e);
+            }
             Ok(())
         }
     }

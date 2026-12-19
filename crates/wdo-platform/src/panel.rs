@@ -26,7 +26,9 @@ use windows_core::{PCWSTR, w};
 use wdo_core::Rect;
 
 use crate::host::DesktopWindows;
-use crate::render::{CompositionSurface, Rgba};
+use std::rc::Rc;
+
+use crate::render::{CompositionSurface, GraphicsDevice, Rgba};
 
 /// Posted to the main window while a title strip moves. `wParam` = title HWND.
 pub const WM_APP_TITLE_MOVED: u32 = WM_APP + 1;
@@ -130,7 +132,12 @@ fn create_child(progman: HWND, role: isize, x: i32, y: i32, w: i32, h: i32) -> c
 
 impl Panel {
     /// Create a panel at `rect` (virtual-screen px). `rect` includes the title strip.
-    pub fn create(host: &DesktopWindows, rect: Rect, style: &PanelStyle) -> crate::Result<Panel> {
+    pub fn create(
+        dev: &Rc<GraphicsDevice>,
+        host: &DesktopWindows,
+        rect: Rect,
+        style: &PanelStyle,
+    ) -> crate::Result<Panel> {
         register()?;
         let mut tl = POINT { x: rect.x, y: rect.y };
         unsafe {
@@ -143,9 +150,9 @@ impl Panel {
             SetWindowPos(body, Some(host.defview), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
             SetWindowPos(title, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
         }
-        let body_surface = CompositionSurface::new(body, rect.w as u32, rect.h as u32)?;
+        let body_surface = CompositionSurface::new(dev, body, rect.w as u32, rect.h as u32)?;
         body_surface.draw_body(style.fill, style.radius, style.body_text.as_deref())?;
-        let title_surface = CompositionSurface::new(title, rect.w as u32, th as u32)?;
+        let title_surface = CompositionSurface::new(dev, title, rect.w as u32, th as u32)?;
         title_surface.draw_title(style.title_fill, &style.title, style.radius)?;
         Ok(Panel {
             title,

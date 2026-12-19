@@ -4,6 +4,7 @@
 //! `UpdateLayeredWindow` content of child windows is not shown; DirectComposition is.
 
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -12,7 +13,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -56,23 +58,21 @@ impl Rgba {
     }
 }
 
-/// A DirectComposition-backed drawing surface for one window.
-pub struct CompositionSurface {
+/// One set of D3D11 / D2D / DirectComposition / DirectWrite objects shared by every panel.
+/// (A device per panel costs ~15 MB each.) Single-threaded: create and use on the UI thread.
+pub struct GraphicsDevice {
     _d3d: ID3D11Device,
-    swap: IDXGISwapChain1,
-    dc: ID2D1DeviceContext,
+    dxgi: IDXGIDevice,
+    factory: IDXGIFactory2,
+    d2d: ID2D1Device,
     dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
     text: IDWriteTextFormat,
     title_fmt: IDWriteTextFormat,
     small: IDWriteTextFormat,
-    width: u32,
-    height: u32,
 }
 
-impl CompositionSurface {
-    pub fn new(hwnd: HWND, width: u32, height: u32) -> crate::Result<Self> {
+impl GraphicsDevice {
+    pub fn new() -> crate::Result<Rc<Self>> {
         unsafe {
             let mut d3d = None;
             D3D11CreateDevice(
@@ -89,6 +89,54 @@ impl CompositionSurface {
             let d3d = d3d.expect("D3D11CreateDevice returned no device");
             let dxgi: IDXGIDevice = d3d.cast()?;
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let d2f: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
+            let d2d = d2f.CreateDevice(&dxgi)?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+
+            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let fmt = |weight, size: f32| {
+                dw.CreateTextFormat(
+                    w!("Segoe UI Variable Text"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )
+            };
+            let text = fmt(DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?;
+            text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let title_fmt = fmt(DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?;
+            title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let small = fmt(DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
+            small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            Ok(Rc::new(Self { _d3d: d3d, dxgi, factory, d2d, dcomp, text, title_fmt, small }))
+        }
+    }
+
+    /// Apply all pending DirectComposition changes (call once after drawing a batch of surfaces).
+    pub fn commit(&self) -> crate::Result<()> {
+        unsafe { self.dcomp.Commit() }
+    }
+}
+
+/// A DirectComposition-backed drawing surface for one window.
+pub struct CompositionSurface {
+    dev: Rc<GraphicsDevice>,
+    swap: IDXGISwapChain1,
+    dc: ID2D1DeviceContext,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual,
+    width: u32,
+    height: u32,
+}
+
+impl CompositionSurface {
+    pub fn new(dev: &Rc<GraphicsDevice>, hwnd: HWND, width: u32, height: u32) -> crate::Result<Self> {
+        unsafe {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width.max(1),
                 Height: height.max(1),
@@ -102,65 +150,13 @@ impl CompositionSurface {
                 Flags: DXGI_SWAP_CHAIN_FLAG(0).0 as u32,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
-
-            let d2f: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&D2D1_FACTORY_OPTIONS::default()))?;
-            let d2dev = d2f.CreateDevice(&dxgi)?;
-            let dc = d2dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
+            let swap = dev.factory.CreateSwapChainForComposition(&dev.dxgi, &desc, None)?;
+            let dc = dev.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let target = dev.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dev.dcomp.CreateVisual()?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
-
-            let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let text = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                15.0,
-                w!("en-us"),
-            )?;
-            text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let title_fmt = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                14.0,
-                w!("en-us"),
-            )?;
-            title_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            title_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let small = dw.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                13.0,
-                w!("en-us"),
-            )?;
-            small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-
-            let s = Self {
-                _d3d: d3d,
-                swap,
-                dc,
-                dcomp,
-                _target: target,
-                _visual: visual,
-                text,
-                title_fmt,
-                small,
-                width,
-                height,
-            };
+            let s = Self { dev: dev.clone(), swap, dc, _target: target, _visual: visual, width, height };
             s.bind_target()?;
             Ok(s)
         }
@@ -210,7 +206,7 @@ impl CompositionSurface {
                 let r = D2D_RECT_F { left: 16.0, top: 40.0, right: w - 16.0, bottom: h - 16.0 };
                 self.dc.DrawText(
                     &wide,
-                    &self.small,
+                    &self.dev.small,
                     &r,
                     &white,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -219,7 +215,7 @@ impl CompositionSurface {
             }
             self.dc.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-            self.dcomp.Commit()?;
+            self.dev.commit()?;
         }
         Ok(())
     }
@@ -243,7 +239,7 @@ impl CompositionSurface {
             let r = D2D_RECT_F { left: 12.0, top: 0.0, right: w - 12.0, bottom: h };
             self.dc.DrawText(
                 &wide,
-                &self.title_fmt,
+                &self.dev.title_fmt,
                 &r,
                 &white,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -251,7 +247,7 @@ impl CompositionSurface {
             );
             self.dc.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-            self.dcomp.Commit()?;
+            self.dev.commit()?;
         }
         Ok(())
     }
@@ -293,7 +289,7 @@ impl CompositionSurface {
                 let wide: Vec<u16> = title.encode_utf16().collect();
                 self.dc.DrawText(
                     &wide,
-                    &self.text,
+                    &self.dev.text,
                     &text_rect,
                     &white,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -302,7 +298,7 @@ impl CompositionSurface {
             }
             self.dc.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-            self.dcomp.Commit()?;
+            self.dev.commit()?;
         }
         Ok(())
     }

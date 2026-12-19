@@ -26,4 +26,4 @@ velopack.workspace = true
 windows.workspace = true
 
 [build-dependencies]
-embed-manifest = "1.5"
+embed-resource = "3"

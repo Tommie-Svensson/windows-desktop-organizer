@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{PCWSTR, w};
 
-use crate::render::{CompositionSurface, Rgba};
+use crate::render::{CompositionSurface, GraphicsDevice, Rgba};
 
 fn ctx<T>(what: &str, r: crate::Result<T>) -> crate::Result<T> {
     r.inspect_err(|e| eprintln!("spike step failed: {what}: {e}"))
@@ -231,13 +231,14 @@ pub fn run_spike(mode: SpikeMode, rect: RECT, secs: u64, raise: bool) -> crate::
         s.title = title;
     });
 
-    let body_surface = ctx("composition body", CompositionSurface::new(body, w as u32, h as u32))?;
+    let dev = GraphicsDevice::new()?;
+    let body_surface = ctx("composition body", CompositionSurface::new(&dev, body, w as u32, h as u32))?;
     let accent = Rgba::from_hex("#159B62", 0.85).unwrap();
     let fill = Rgba::from_hex(&std::env::var("WDO_SPIKE_FILL").unwrap_or_else(|_| "#2E7DFF".into()), 0.45).unwrap();
     match title {
         Some(t) => {
             body_surface.draw_panel(fill, None, "", 10.0)?;
-            let ts = ctx("composition title", CompositionSurface::new(t, w as u32, title_h as u32))?;
+            let ts = ctx("composition title", CompositionSurface::new(&dev, t, w as u32, title_h as u32))?;
             ts.draw_panel(accent, None, "Spike group — drag me", 10.0)?;
             std::mem::forget(ts); // keep alive for the spike's lifetime
         }

@@ -4,16 +4,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, KillTimer, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW, KillTimer,
+    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use wdo_core::engine::{self, Metrics};
 use wdo_core::store::{Retention, Store};
@@ -23,11 +25,16 @@ use wdo_platform::desktop::DesktopView;
 use wdo_platform::host::{DesktopWindows, find_desktop_windows};
 use wdo_platform::monitors;
 use wdo_platform::panel::{Panel, PanelStyle, WM_APP_TITLE_DROPPED, WM_APP_TITLE_MOVED, set_main_window};
-use wdo_platform::render::Rgba;
+use wdo_platform::render::{GraphicsDevice, Rgba};
+use wdo_platform::tray::{self, TrayIcon, WM_APP_TRAY};
 
 const MAIN_CLASS: PCWSTR = w!("WDO.Main");
 const TIMER_DISPLAY: usize = 1;
 const TIMER_EXPLORER: usize = 2;
+const TIMER_TRAY_PROMOTE: usize = 3;
+const CMD_ABOUT: u32 = 1001;
+const CMD_QUIT: u32 = 1002;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -47,6 +54,8 @@ struct App {
     /// title HWND -> (group, panel)
     panels: HashMap<isize, (GroupId, Panel)>,
     msg_taskbar_created: u32,
+    gfx: Rc<GraphicsDevice>,
+    tray: Option<TrayIcon>,
 }
 
 thread_local! {
@@ -90,7 +99,7 @@ impl App {
                 radius: 8.0,
                 title_height: m.title_height,
             };
-            match Panel::create(&host, rect, &style) {
+            match Panel::create(&self.gfx, &host, rect, &style) {
                 Ok(p) => {
                     self.panels.insert(p.title.0 as isize, (g.id, p));
                 }
@@ -185,9 +194,47 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             with_app(|app| app.on_title_dropped(HWND(wp.0 as *mut _)));
             return LRESULT(0);
         }
+        WM_APP_TRAY => {
+            if tray::wants_menu(lp) {
+                let header = format!("Windows Desktop Organizer {VERSION}");
+                let cmd = tray::show_menu(
+                    hwnd,
+                    Some(tray::anchor(wp)),
+                    &[
+                        Some((0, header.as_str(), false)),
+                        None,
+                        Some((CMD_ABOUT, "About…", true)),
+                        None,
+                        Some((CMD_QUIT, "Quit", true)),
+                    ],
+                );
+                match cmd {
+                    CMD_ABOUT => show_about(hwnd),
+                    CMD_QUIT => unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                    _ => {}
+                }
+            }
+            return LRESULT(0);
+        }
         WM_DISPLAYCHANGE => {
             tracing::info!("display change; debouncing");
             unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 2500, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_TRAY_PROMOTE => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app(|app| {
+                if let Some(t) = &app.tray
+                    && t.promote_if_unset()
+                {
+                    tracing::info!("tray icon promoted to the visible notification area");
+                }
+                Ok(())
+            });
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_DISPLAY || wp.0 == TIMER_EXPLORER => {
@@ -206,6 +253,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_DESTROY => {
             with_app(|app| {
                 app.panels.clear();
+                app.tray = None; // removes the notification icon
                 Ok(())
             });
             unsafe { PostQuitMessage(0) };
@@ -213,12 +261,37 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         m if tbc != 0 && m == tbc => {
             tracing::info!("Explorer restarted (TaskbarCreated); rebuilding shortly");
+            with_app(|app| {
+                if let Some(t) = &app.tray {
+                    t.readd();
+                }
+                Ok(())
+            });
             unsafe { SetTimer(Some(hwnd), TIMER_EXPLORER, 1500, None) };
             return LRESULT(0);
         }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn show_about(owner: HWND) {
+    let text = format!(
+        "Windows Desktop Organizer {VERSION}\n\n\
+         Organises desktop icons into groups and remembers a layout for every monitor setup.\n\n\
+         Data: {}\n\
+         Source: https://github.com/Tommie-Svensson/windows-desktop-organizer\n\n\
+         Licensed under MIT OR Apache-2.0.",
+        data_dir().display()
+    );
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            &HSTRING::from(text),
+            w!("About Windows Desktop Organizer"),
+            MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
 }
 
 pub fn running_instance() -> Option<HWND> {
@@ -277,10 +350,28 @@ pub fn run() -> Result<()> {
     set_main_window(main);
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
-    let mut app =
-        App { store, doc, topo: Topology::default(), host: None, panels: HashMap::new(), msg_taskbar_created };
+    let gfx = GraphicsDevice::new().context("creating Direct3D/Direct2D device")?;
+    let tray = match TrayIcon::add(main, &format!("Windows Desktop Organizer {VERSION}")) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::error!(error = %e, "adding tray icon failed");
+            None
+        }
+    };
+    let mut app = App {
+        store,
+        doc,
+        topo: Topology::default(),
+        host: None,
+        panels: HashMap::new(),
+        msg_taskbar_created,
+        gfx,
+        tray,
+    };
     app.rebuild()?;
     APP.with(|a| *a.borrow_mut() = Some(app));
+    // Explorer creates the NotifyIconSettings entry shortly after the first NIM_ADD.
+    unsafe { SetTimer(Some(main), TIMER_TRAY_PROMOTE, 3000, None) };
 
     let mut msg = MSG::default();
     unsafe {

@@ -12,5 +12,6 @@ pub mod host;
 pub mod monitors;
 pub mod panel;
 pub mod render;
+pub mod tray;
 
 pub type Result<T> = windows_core::Result<T>;

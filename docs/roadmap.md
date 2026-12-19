@@ -13,7 +13,11 @@
 - [ ] Display-change watcher with debounce. Log Sunshine VDD connect/disconnect and sleep/wake.
 
 ## M2: First usable release
-- [ ] Background app: single instance, tray menu, start with Windows, rolling logs
+- [x] Resident app draws group panels from document.json and positions member icons (seeded from the old Fences layout)
+- [x] Single instance (main window class), `quit` command, rolling daily logs, release builds without console
+- [x] Tray icon (About / Quit), auto-promoted to the visible tray on first run, re-added after Explorer restart; app icon + version resource
+- [x] One shared D3D/D2D/DirectComposition device for all panels (~190 MB → ~60 MB)
+- [ ] Start with Windows (tray toggle)
 - [ ] Group panels: create/rename/delete, move/resize, colour/opacity, title bar, collapse
 - [ ] Drag icons from the desktop into groups (detect icon drops in group areas, re-flow the group)
 - [ ] Apply layout on startup and on topology change; capture changes per topology

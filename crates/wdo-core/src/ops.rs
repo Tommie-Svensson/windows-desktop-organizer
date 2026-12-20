@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{self, Metrics};
 use crate::geometry::{Rect, Size};
-use crate::model::{Document, Group, GroupId, GroupKind, ItemRef, PortalSort};
+use crate::model::{Document, Group, GroupId, GroupKind, ItemRef, PortalLayout, PortalSort};
 use crate::monitor::{MonitorDescriptor, Topology};
 
 /// Rectangle relative to a monitor's top-left corner, in physical pixels.
@@ -55,8 +55,34 @@ pub enum Op {
         /// Icon/thumbnail size in px: 32, 48, 96, 160 or 256 (default 48; use 160+ for image folders).
         #[serde(default)]
         icon_size: Option<u32>,
+        /// "icons" (grid, default) or "list" (name, date, size per row).
+        #[serde(default)]
+        layout: Option<PortalLayout>,
     },
-    /// Change a folder portal: folder, sort order (name/modified/type/size), hidden files, icon size.
+    /// Create a sticky note (a panel showing free text). Without `rect` a free spot is found.
+    CreateNote {
+        title: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        monitor: Option<String>,
+        #[serde(default)]
+        rect: Option<MonRect>,
+        /// Text size in px (default 16).
+        #[serde(default)]
+        font_size: Option<u32>,
+    },
+    /// Change the text and/or text size of a note.
+    SetNote {
+        group: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        font_size: Option<u32>,
+    },
+    /// Change a folder portal: folder, sort order (name/modified/type/size), hidden files, icon size, layout.
     SetFolderView {
         group: String,
         #[serde(default)]
@@ -67,6 +93,9 @@ pub enum Op {
         show_hidden: Option<bool>,
         #[serde(default)]
         icon_size: Option<u32>,
+        /// "icons" or "list".
+        #[serde(default)]
+        layout: Option<PortalLayout>,
     },
     RenameGroup {
         group: String,
@@ -204,6 +233,16 @@ pub fn snap_icon_size(v: u32) -> u32 {
     *ICON_SIZES.iter().min_by_key(|s| s.abs_diff(v)).expect("non-empty")
 }
 
+/// Note text sizes (px).
+pub const NOTE_FONTS: [u32; 4] = [13, 16, 20, 28];
+/// Default size of a new note.
+pub const NOTE_SIZE: Size = Size { w: 300, h: 220 };
+
+/// Nearest supported note text size.
+pub fn snap_note_font(v: u32) -> u32 {
+    *NOTE_FONTS.iter().min_by_key(|s| s.abs_diff(v)).expect("non-empty")
+}
+
 /// First free spot of `size` inside `bounds` keeping `gap` to `others` (scan in 8 px steps).
 pub fn find_free_rect(bounds: Rect, size: Size, others: &[Rect], gap: i32) -> Option<Rect> {
     let step = 8;
@@ -330,7 +369,7 @@ pub fn apply(
                 }
                 rep.applied.push(format!("created group {title:?} with {} items", its.len()));
             }
-            Op::CreateFolderPortal { title, path, color, monitor, rect, icon_size } => {
+            Op::CreateFolderPortal { title, path, color, monitor, rect, icon_size, layout } => {
                 if find_group(doc, title).is_some() {
                     return Err(bad(format!("a group named {title:?} already exists")));
                 }
@@ -342,6 +381,7 @@ pub fn apply(
                     sort: PortalSort::Modified,
                     show_hidden: false,
                     icon_size: icon_size.map(snap_icon_size).unwrap_or_else(crate::model::default_icon_size),
+                    layout: layout.unwrap_or_default(),
                 };
                 if let Some(c) = color {
                     g.style.color = parse_color(c).ok_or_else(|| bad(format!("bad colour {c:?}")))?;
@@ -360,12 +400,60 @@ pub fn apply(
                 engine::capture_group(doc, topo, gid, r, false);
                 rep.applied.push(format!("created folder portal {title:?} -> {path}"));
             }
-            Op::SetFolderView { group: g, path, sort, show_hidden, icon_size } => {
+            Op::CreateNote { title, text, color, monitor, rect, font_size } => {
+                if find_group(doc, title).is_some() {
+                    return Err(bad(format!("a group named {title:?} already exists")));
+                }
+                let mon =
+                    find_monitor(topo, monitor.as_deref()).ok_or_else(|| bad(format!("no monitor {monitor:?}")))?;
+                let mut g = Group::new_icons(title.clone());
+                g.kind = GroupKind::Note {
+                    text: text.clone(),
+                    font_size: font_size.map(snap_note_font).unwrap_or_else(crate::model::default_note_font),
+                };
+                g.style.color = "#E2A336".into();
+                if let Some(c) = color {
+                    g.style.color = parse_color(c).ok_or_else(|| bad(format!("bad colour {c:?}")))?;
+                }
+                g.style.opacity = 0.9;
+                let gid = g.id;
+                doc.groups.push(g);
+                let r = match rect {
+                    Some(r) => check_fits(mon, *r).map_err(bad)?,
+                    None => {
+                        let others: Vec<Rect> = current_rects(doc, topo, m).into_iter().map(|(_, r)| r).collect();
+                        find_free_rect(mon.work_area, NOTE_SIZE, &others, m.spacing)
+                            .ok_or_else(|| bad("no free space on that monitor".into()))?
+                    }
+                };
+                engine::capture_group(doc, topo, gid, r, false);
+                rep.applied.push(format!("created note {title:?}"));
+            }
+            Op::SetNote { group: g, text, font_size } => {
                 let gid = group(doc, g)?;
                 let grp = doc.group_mut(gid).expect("found");
-                let GroupKind::FolderPortal { path: p, sort: s, show_hidden: h, icon_size: i } = &mut grp.kind else {
+                let GroupKind::Note { text: t, font_size: f } = &mut grp.kind else {
+                    return Err(bad(format!("{g:?} is not a note")));
+                };
+                if let Some(v) = text {
+                    *t = v.clone();
+                }
+                if let Some(v) = font_size {
+                    *f = snap_note_font(*v);
+                }
+                rep.applied.push(format!("updated note {g:?}"));
+            }
+            Op::SetFolderView { group: g, path, sort, show_hidden, icon_size, layout } => {
+                let gid = group(doc, g)?;
+                let grp = doc.group_mut(gid).expect("found");
+                let GroupKind::FolderPortal { path: p, sort: s, show_hidden: h, icon_size: i, layout: l } =
+                    &mut grp.kind
+                else {
                     return Err(bad(format!("{g:?} is not a folder view")));
                 };
+                if let Some(v) = layout {
+                    *l = *v;
+                }
                 if let Some(v) = path {
                     *p = v.clone();
                 }
@@ -433,7 +521,7 @@ pub fn apply(
             Op::MoveItems { items: its, group: g, position } => {
                 let gid = group(doc, g)?;
                 if doc.group(gid).is_some_and(|x| x.kind != GroupKind::Icons) {
-                    return Err(bad(format!("{g:?} is a folder portal; it cannot hold desktop icons")));
+                    return Err(bad(format!("{g:?} is a folder view or note; it cannot hold desktop icons")));
                 }
                 let mut pos = *position;
                 for it in its {

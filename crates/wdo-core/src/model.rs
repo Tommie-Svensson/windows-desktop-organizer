@@ -77,6 +77,17 @@ pub enum PortalSort {
     Size,
 }
 
+/// How a folder view shows its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PortalLayout {
+    /// Grid of icons / thumbnails with labels below.
+    #[default]
+    Icons,
+    /// One row per item: small icon, name, date modified and size.
+    List,
+}
+
 /// What a group shows. New content types (gadgets) are added as variants.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -93,7 +104,21 @@ pub enum GroupKind {
         /// Icon / thumbnail size in px (32, 48, 96, 160, 256).
         #[serde(default = "default_icon_size")]
         icon_size: u32,
+        #[serde(default)]
+        layout: PortalLayout,
     },
+    /// A sticky note: free text drawn in the panel.
+    Note {
+        #[serde(default)]
+        text: String,
+        /// Text size in px.
+        #[serde(default = "default_note_font")]
+        font_size: u32,
+    },
+}
+
+pub fn default_note_font() -> u32 {
+    16
 }
 
 pub fn default_icon_size() -> u32 {
@@ -264,8 +289,12 @@ mod tests {
             sort: PortalSort::Modified,
             show_hidden: false,
             icon_size: 96,
+            layout: PortalLayout::List,
         };
         d.groups.push(g);
+        let mut n = Group::new_icons("Todo");
+        n.kind = GroupKind::Note { text: "milk\neggs".into(), font_size: 18 };
+        d.groups.push(n);
         let s = serde_json::to_string_pretty(&d).unwrap();
         assert!(s.contains("\"type\": \"folder_portal\""));
         let back: Document = serde_json::from_str(&s).unwrap();

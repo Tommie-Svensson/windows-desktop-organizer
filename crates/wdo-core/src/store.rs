@@ -124,6 +124,26 @@ impl Store {
         Ok(v)
     }
 
+    /// Age of the newest backup with `reason` (from its file name), if any.
+    pub fn newest_backup_age(&self, reason: &str, now: OffsetDateTime) -> Option<time::Duration> {
+        let (p, _) = self.list_backups().ok()?.into_iter().find(|(_, r)| r == reason)?;
+        let stem = p.file_stem()?.to_string_lossy().to_string();
+        let stamp = stem.split_once('-')?.0;
+        let fmt = format_description!("[year][month][day]T[hour][minute][second]Z");
+        let t = time::PrimitiveDateTime::parse(stamp, &fmt).ok()?.assume_utc();
+        Some(now - t)
+    }
+
+    /// Back up unless a backup with the same `reason` is younger than `min_age` (keeps frequent
+    /// automatic "change" backups from pushing older states out of the retention window).
+    pub fn backup_throttled(&self, doc: &Document, reason: &str, min_age: time::Duration) -> Result<Option<PathBuf>> {
+        let now = OffsetDateTime::now_utc();
+        if self.newest_backup_age(reason, now).is_some_and(|a| a < min_age) {
+            return Ok(None);
+        }
+        self.backup(doc, reason).map(Some)
+    }
+
     pub fn prune_backups(&self, r: Retention) -> Result<usize> {
         let mut seen = std::collections::HashMap::<String, usize>::new();
         let mut removed = 0;
@@ -209,6 +229,20 @@ fn write_atomic(p: &Path, doc: &Document) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::Group;
+
+    #[test]
+    fn change_backups_are_throttled() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let d = Document::default();
+        let ten = time::Duration::minutes(10);
+        assert!(s.backup_throttled(&d, "change", ten).unwrap().is_some());
+        assert!(s.backup_throttled(&d, "change", ten).unwrap().is_none(), "second one within 10 min is skipped");
+        assert!(s.backup_throttled(&d, "ai", ten).unwrap().is_some(), "other reasons are independent");
+        let age = s.newest_backup_age("change", OffsetDateTime::now_utc()).unwrap();
+        assert!(age < time::Duration::minutes(1));
+        assert!(s.backup_throttled(&d, "change", time::Duration::ZERO).unwrap().is_some());
+    }
 
     #[test]
     fn save_load_backup_prune() {

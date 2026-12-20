@@ -44,7 +44,8 @@
 
 ## 0.3 additions
 - [x] Live folder views: shell icons + thumbnails, watcher, wheel scroll, open, Explorer context menu, drag out, sort, hidden files
-- [ ] Folder views: drop files in, navigate into subfolders, keyboard
+- [x] Folder views: drop files in, navigate into subfolders
+- [ ] Folder views: keyboard
 
 ## 0.4 additions
 - [x] Dark / follow-Windows / light menus and dialogs
@@ -57,3 +58,11 @@
 - [x] Icons move along live while a group is moved or resized
 - [x] Icon groups can't be resized smaller than their icons need (bigger is fine)
 - [x] Icons centred in their cells (equal left/right padding), using Explorer's icon size
+
+## 0.5 additions
+- [x] Folder views: list layout (icon, name, date, size), browse into subfolders (Back tile, mouse back button, breadcrumb), drop files in (shell drop target: move/copy like Explorer, onto subfolder tiles too)
+- [x] Sticky notes (new panel type): in-place editor, text size, colour/opacity like groups; MCP `create_note` / `set_note`
+- [x] Multi-select groups (Ctrl+click titles) and move them together; block placement keeps spacing
+- [x] Smoother icon following: positions posted to the desktop list view during drags, members cached at the last sync
+- [x] Automatic "change" backups throttled to one per 10 minutes (older states are no longer pushed out within minutes)
+- [ ] Quick-hide (double-click the desktop), backups/restore-with-preview menu, roll-up

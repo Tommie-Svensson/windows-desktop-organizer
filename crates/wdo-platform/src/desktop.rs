@@ -3,9 +3,11 @@
 //! `IShellWindows::FindWindowSW(SWC_DESKTOP)` → `IServiceProvider` → `IShellBrowser`
 //! → `QueryActiveShellView` → `IFolderView2`.
 //!
-//! Cross-process `LVM_SETITEMPOSITION` is deliberately not used (unreliable since Windows 10 1809).
+//! Cross-process `LVM_SETITEMPOSITION` (posted, no pointers) is only used for live feedback while a
+//! group is dragged; the final positions always go through `IFolderView::SelectAndPositionItems`
+//! so Explorer saves them.
 
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IServiceProvider};
 use windows::Win32::System::Variant::VARIANT;
@@ -15,7 +17,8 @@ use windows::Win32::UI::Shell::{
     IShellWindows, SID_STopLevelBrowser, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SVGIO_ALLVIEW,
     SVSI_POSITIONITEM, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
 };
-use windows_core::{Interface, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW};
+use windows_core::{Interface, PCWSTR, PWSTR, w};
 
 use wdo_core::Point;
 
@@ -158,6 +161,24 @@ impl DesktopView {
     pub fn set_auto_arrange(&self, on: bool) -> crate::Result<()> {
         let mask = (FWF_AUTOARRANGE.0 | FWF_SNAPTOGRID.0) as u32;
         unsafe { self.view.SetCurrentFolderFlags(mask, if on { mask } else { 0 }) }
+    }
+
+    /// Move icons right away without waiting for Explorer (`LVM_SETITEMPOSITION`, posted): for live
+    /// feedback while a group is dragged. The list-view index equals the folder-view index and both
+    /// use the same coordinates. Follow up with [`Self::set_positions`] to make positions stick.
+    pub fn post_positions(&self, moves: &[(&DesktopIcon, Point)]) {
+        const LVM_SETITEMPOSITION: u32 = 0x1000 + 15;
+        let Ok(lv) = (unsafe { FindWindowExW(Some(self.defview), None, w!("SysListView32"), PCWSTR::null()) }) else {
+            return;
+        };
+        let o = self.origin();
+        for (icon, p) in moves {
+            let (x, y) = (p.x - o.x, p.y - o.y);
+            let lp = ((y as i16 as u16 as u32) << 16 | (x as i16 as u16 as u32)) as isize;
+            unsafe {
+                let _ = PostMessageW(Some(lv), LVM_SETITEMPOSITION, WPARAM(icon.index as usize), LPARAM(lp));
+            }
+        }
     }
 
     /// Move icons to virtual-screen positions. Items are matched by index from [`Self::icons`].

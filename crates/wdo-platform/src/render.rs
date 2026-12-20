@@ -27,9 +27,9 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -80,6 +80,11 @@ pub struct GraphicsDevice {
     small: IDWriteTextFormat,
     /// Icon labels: centred, wrapping, ellipsis when it does not fit.
     label: IDWriteTextFormat,
+    /// List rows: one line, left / right aligned, ellipsis.
+    row: IDWriteTextFormat,
+    row_right: IDWriteTextFormat,
+    /// For per-note text formats (size chosen by the user).
+    dw: IDWriteFactory,
 }
 
 impl GraphicsDevice {
@@ -137,7 +142,38 @@ impl GraphicsDevice {
                 },
                 &sign,
             )?;
-            Ok(Rc::new(Self { _d3d: d3d, dxgi, factory, d2d, dcomp, text, title_fmt, small, label }))
+            let one_line = |align| -> windows_core::Result<IDWriteTextFormat> {
+                let f = fmt(DWRITE_FONT_WEIGHT_NORMAL, 12.5)?;
+                f.SetTextAlignment(align)?;
+                f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                let sign = dw.CreateEllipsisTrimmingSign(&f)?;
+                f.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    },
+                    &sign,
+                )?;
+                Ok(f)
+            };
+            let row = one_line(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let row_right = one_line(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            Ok(Rc::new(Self {
+                _d3d: d3d,
+                dxgi,
+                factory,
+                d2d,
+                dcomp,
+                text,
+                title_fmt,
+                small,
+                label,
+                row,
+                row_right,
+                dw,
+            }))
         }
     }
 
@@ -375,6 +411,49 @@ impl CompositionSurface {
         Ok(())
     }
 
+    /// Sticky note: body background and wrapped text below the title strip (or a dim hint when
+    /// the note is empty).
+    pub fn draw_note(&self, fill: Rgba, radius: f32, top: f32, text: &str, font_px: f32) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            let fmt = self.dev.dw.CreateTextFormat(
+                w!("Segoe UI Variable Text"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_px,
+                w!("en-us"),
+            )?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            self.dc.BeginDraw();
+            self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let body = self.dc.CreateSolidColorBrush(&fill.d2d(), None)?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 0.5, top: 0.5, right: w - 0.5, bottom: h - 0.5 },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc.FillRoundedRectangle(&rr, &body);
+            let edge = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.22 }, None)?;
+            self.dc.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+            let (shown, alpha) = if text.trim().is_empty() { ("Double-click to write…", 0.55) } else { (text, 0.97) };
+            let ink = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, None)?;
+            let shadow =
+                self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 * alpha }, None)?;
+            let wide: Vec<u16> = shown.encode_utf16().collect();
+            let r = D2D_RECT_F { left: 14.0, top: top + 10.0, right: w - 14.0, bottom: h - 10.0 };
+            let sr = D2D_RECT_F { left: r.left + 1.0, top: r.top + 1.0, right: r.right + 1.0, bottom: r.bottom + 1.0 };
+            self.dc.DrawText(&wide, &fmt, &sr, &shadow, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.dc.DrawText(&wide, &fmt, &r, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.dc.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.dev.commit()?;
+        }
+        Ok(())
+    }
+
     /// Create a GPU bitmap from premultiplied BGRA pixels (usable on every surface of the device).
     pub fn create_bitmap(&self, width: u32, height: u32, bgra: &[u8]) -> crate::Result<ID2D1Bitmap1> {
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -424,6 +503,7 @@ impl CompositionSurface {
             let shadow = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.6 }, None)?;
             let hover = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 }, None)?;
             let sel = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.55, g: 0.8, b: 1.0, a: 0.35 }, None)?;
+            let dim_text = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.7 }, None)?;
             for c in cells {
                 let cell = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -440,8 +520,12 @@ impl CompositionSurface {
                 } else if c.hover {
                     self.dc.FillRoundedRectangle(&cell, &hover);
                 }
-                let ix = c.x + (c.w - c.icon_px) / 2.0;
-                let iy = c.y + 6.0;
+                // List rows: icon at the left, name, details right-aligned. Grid: icon above label.
+                let (ix, iy) = if c.list {
+                    (c.x + 6.0, c.y + (c.h - c.icon_px) / 2.0)
+                } else {
+                    (c.x + (c.w - c.icon_px) / 2.0, c.y + 6.0)
+                };
                 if let Some(bmp) = c.icon {
                     let sz = bmp.GetPixelSize();
                     let scale = (c.icon_px / sz.width.max(1) as f32).min(c.icon_px / sz.height.max(1) as f32);
@@ -455,6 +539,37 @@ impl CompositionSurface {
                     self.dc.DrawBitmap(bmp, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                 }
                 let wide: Vec<u16> = c.label.encode_utf16().collect();
+                if c.list {
+                    let detail_w = if c.detail.is_some() { (c.w * 0.42).min(210.0) } else { 0.0 };
+                    let name = D2D_RECT_F {
+                        left: ix + c.icon_px + 8.0,
+                        top: c.y,
+                        right: c.x + c.w - detail_w - 6.0,
+                        bottom: c.y + c.h,
+                    };
+                    self.dc.DrawText(
+                        &wide,
+                        &self.dev.row,
+                        &name,
+                        &white,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    if let Some(d) = c.detail {
+                        let dw: Vec<u16> = d.encode_utf16().collect();
+                        let dr =
+                            D2D_RECT_F { left: name.right + 6.0, top: c.y, right: c.x + c.w - 8.0, bottom: c.y + c.h };
+                        self.dc.DrawText(
+                            &dw,
+                            &self.dev.row_right,
+                            &dr,
+                            &dim_text,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    continue;
+                }
                 let ly = iy + c.icon_px + 4.0;
                 let lr = D2D_RECT_F {
                     left: c.x + 4.0,
@@ -529,4 +644,7 @@ pub struct PortalCell<'a> {
     pub label: &'a str,
     pub hover: bool,
     pub selected: bool,
+    /// List layout: one row per item with `detail` (date · size) right-aligned.
+    pub list: bool,
+    pub detail: Option<&'a str>,
 }

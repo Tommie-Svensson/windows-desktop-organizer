@@ -2,7 +2,8 @@
 //!
 //! * Lists the folder (sorted, hidden files optional), draws a grid of shell icons / thumbnails
 //!   with wrapped labels, scrolls with the mouse wheel.
-//! * Double-click opens an item (default verb), right-click shows the real Explorer context menu
+//! * Double-click opens an item (default verb) or browses into a subfolder (a "Back" tile, the
+//!   mouse back button and the title breadcrumb lead back), right-click shows the real Explorer context menu
 //!   (`IContextMenu`, incl. "Open with" / "Send to" submenus via `IContextMenu3`), dragging an
 //!   item out starts a shell drag-and-drop (copy/move/link like Explorer).
 //! * A watcher thread (`FindFirstChangeNotificationW`) posts [`WM_APP_PORTAL_CHANGED`] to the main
@@ -65,6 +66,8 @@ pub struct PortalConfig {
     pub icon_px: i32,
     pub padding: i32,
     pub title_h: i32,
+    /// List layout: one row per item (`cell.1` = row height, `icon_px` = small icon).
+    pub list: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,14 +77,16 @@ pub struct Entry {
     pub is_dir: bool,
     pub modified: SystemTime,
     pub size: u64,
+    /// The "Back" tile shown while browsing a subfolder (`path` = the parent folder).
+    pub up: bool,
 }
 
-/// Read and sort a folder.
-pub fn list_folder(cfg: &PortalConfig) -> Result<Vec<Entry>, String> {
+/// Read and sort `folder` with the view settings of `cfg`.
+pub fn list_folder(folder: &Path, cfg: &PortalConfig) -> Result<Vec<Entry>, String> {
     use std::os::windows::fs::MetadataExt;
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
-    let rd = std::fs::read_dir(&cfg.folder).map_err(|e| format!("{}: {e}", cfg.folder.display()))?;
+    let rd = std::fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut v = Vec::new();
     for de in rd.flatten() {
         let Ok(md) = de.metadata() else { continue };
@@ -102,6 +107,7 @@ pub fn list_folder(cfg: &PortalConfig) -> Result<Vec<Entry>, String> {
             is_dir: md.is_dir(),
             modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             size: md.len(),
+            up: false,
         });
         if v.len() >= MAX_ENTRIES {
             break;
@@ -360,6 +366,8 @@ impl Drop for FolderWatcher {
 /// State of one folder view.
 pub struct PortalView {
     pub cfg: PortalConfig,
+    /// Folder shown right now: `cfg.folder` or a subfolder of it the user browsed into.
+    current: PathBuf,
     entries: Vec<Entry>,
     error: Option<String>,
     icons: HashMap<PathBuf, (SystemTime, Option<ID2D1Bitmap1>)>,
@@ -383,6 +391,7 @@ pub struct PortalView {
 impl PortalView {
     pub fn new(cfg: PortalConfig) -> Self {
         let mut v = PortalView {
+            current: cfg.folder.clone(),
             cfg,
             entries: Vec::new(),
             error: None,
@@ -406,7 +415,8 @@ impl PortalView {
     pub fn start_watching(&mut self, notify: HWND, body: HWND) {
         self.body = body.0 as isize;
         self.notify = notify.0 as isize;
-        self.watcher = FolderWatcher::start(&self.cfg.folder, notify, body);
+        self.watcher = None; // stop the old watcher first
+        self.watcher = FolderWatcher::start(&self.current, notify, body);
         if self.watcher.is_none() {
             tracing::warn!(folder = %self.cfg.folder.display(), "cannot watch folder for changes");
         }
@@ -415,8 +425,16 @@ impl PortalView {
     /// Re-read the folder, keeping the selection (by path) and dropping stale icons.
     pub fn reload(&mut self) {
         let sel = self.selected.and_then(|i| self.entries.get(i)).map(|e| e.path.clone());
-        match list_folder(&self.cfg) {
-            Ok(v) => {
+        match list_folder(&self.current, &self.cfg) {
+            Ok(mut v) => {
+                if let Some(parent) = self.parent() {
+                    let modified =
+                        std::fs::metadata(&parent).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                    v.insert(
+                        0,
+                        Entry { path: parent, label: "Back".into(), is_dir: true, modified, size: 0, up: true },
+                    );
+                }
                 self.entries = v;
                 self.error = None;
             }
@@ -436,7 +454,68 @@ impl PortalView {
         self.entries.get(i)
     }
 
+    /// Folder shown right now.
+    pub fn current(&self) -> &Path {
+        &self.current
+    }
+
+    /// Parent of the current folder while browsing below the configured folder.
+    fn parent(&self) -> Option<PathBuf> {
+        (self.current != self.cfg.folder).then(|| self.current.parent().map(Path::to_path_buf)).flatten()
+    }
+
+    /// Subfolders browsed into, relative to the configured folder (for the title breadcrumb).
+    pub fn breadcrumb(&self) -> Vec<String> {
+        self.current
+            .strip_prefix(&self.cfg.folder)
+            .map(|rel| rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Show `folder` (the configured folder or one below it). Returns false if not allowed.
+    pub fn navigate(&mut self, folder: PathBuf) -> bool {
+        if !folder.starts_with(&self.cfg.folder) || folder == self.current {
+            return false;
+        }
+        self.current = folder;
+        self.scroll = 0;
+        self.selected = None;
+        self.press = None;
+        self.reload();
+        if self.notify != 0 {
+            let (n, b) = (HWND(self.notify as *mut _), HWND(self.body as *mut _));
+            self.start_watching(n, b);
+        }
+        true
+    }
+
+    /// Go one level up (mouse back button). Returns false at the configured folder.
+    pub fn back(&mut self) -> bool {
+        self.parent().is_some_and(|p| self.navigate(p))
+    }
+
+    /// Folder a drop at client point `pt` goes into: a hovered subfolder or the current folder.
+    pub fn drop_folder_at(&self, pt: POINT, w: i32, h: i32) -> (PathBuf, Option<usize>) {
+        match self.hit(pt, w, h).and_then(|i| self.entries.get(i).map(|e| (i, e))) {
+            Some((i, e)) if e.is_dir => (e.path.clone(), Some(i)),
+            _ => (self.current.clone(), None),
+        }
+    }
+
+    /// Reset to the configured folder (after the folder setting changed).
+    pub fn reset_to_root(&mut self) {
+        self.current = self.cfg.folder.clone();
+    }
+
+    /// Cell size for body width `w` (list rows span the width, clear of the scrollbar).
+    fn cell(&self, w: i32) -> (i32, i32) {
+        if self.cfg.list { ((w - 2 * self.cfg.padding - 10).max(40), self.cfg.cell.1) } else { self.cfg.cell }
+    }
+
     fn grid(&self, w: i32) -> (i32, i32) {
+        if self.cfg.list {
+            return (1, self.cfg.padding);
+        }
         let (cw, _) = self.cfg.cell;
         let cols = ((w - 2 * self.cfg.padding) / cw).max(1);
         let x0 = (w - cols * cw) / 2;
@@ -468,7 +547,7 @@ impl PortalView {
 
     fn cell_origin(&self, i: usize, w: i32) -> (i32, i32) {
         let (cols, x0) = self.grid(w);
-        let (cw, ch) = self.cfg.cell;
+        let (cw, ch) = self.cell(w);
         let (c, r) = (i as i32 % cols, i as i32 / cols);
         (x0 + c * cw, self.cfg.title_h + self.cfg.padding / 2 + r * ch - self.scroll)
     }
@@ -479,7 +558,7 @@ impl PortalView {
             return None;
         }
         let (cols, x0) = self.grid(w);
-        let (cw, ch) = self.cfg.cell;
+        let (cw, ch) = self.cell(w);
         if pt.x < x0 || pt.x >= x0 + cols * cw {
             return None;
         }
@@ -514,7 +593,7 @@ impl PortalView {
         let (w, h) = surf.size();
         let (w, h) = (w as i32, h as i32);
         self.clamp_scroll(w, h);
-        let (cw, ch) = self.cfg.cell;
+        let (cw, ch) = self.cell(w);
         let visible: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let (_, y) = self.cell_origin(i, w);
@@ -544,9 +623,13 @@ impl PortalView {
                 }
             }
         }
+        // List rows show "date · size" when there is room for it.
+        let details: Vec<Option<String>> =
+            visible.iter().map(|&i| (self.cfg.list && cw >= 300).then(|| detail_text(&self.entries[i]))).collect();
         let cells: Vec<PortalCell<'_>> = visible
             .iter()
-            .map(|&i| {
+            .zip(&details)
+            .map(|(&i, detail)| {
                 let (x, y) = self.cell_origin(i, w);
                 let e = &self.entries[i];
                 PortalCell {
@@ -559,12 +642,19 @@ impl PortalView {
                     label: &e.label,
                     hover: self.hover == Some(i),
                     selected: self.selected == Some(i),
+                    list: self.cfg.list,
+                    detail: detail.as_deref(),
                 }
             })
             .collect();
         let message = match (&self.error, self.entries.is_empty()) {
             (Some(e), _) => Some(format!("Folder not available\n{e}")),
             (None, true) => Some("This folder is empty".to_string()),
+            // Only the "Back" tile: show the hint below it.
+            (None, false) if self.entries.iter().all(|e| e.up) => {
+                let gap = if self.cfg.list { "\n\n\n" } else { "\n\n\n\n\n\n" };
+                Some(format!("{gap}This folder is empty"))
+            }
             _ => None,
         };
         let scrollbar = self.thumb(w, h).map(|(top, th)| (top, th, self.sb_drag.is_some() || self.sb_hover));
@@ -620,6 +710,53 @@ impl PortalView {
         let before = self.scroll;
         self.scroll = (frac * max as f32).round() as i32;
         before != self.scroll
+    }
+}
+
+/// "2026-12-19 14:03 · 1.2 MB" (local time) for list rows.
+fn detail_text(e: &Entry) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let date = e
+        .modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| {
+            // FILETIME: 100 ns ticks since 1601-01-01.
+            let ticks = d.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+            let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+            let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+            unsafe {
+                FileTimeToSystemTime(&ft, &mut utc).ok()?;
+                SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+            }
+            Some(format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+            ))
+        })
+        .unwrap_or_default();
+    if e.up {
+        return String::new();
+    }
+    let size = if e.is_dir { "Folder".to_string() } else { human_size(e.size) };
+    format!("{date}  ·  {size}")
+}
+
+fn human_size(b: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b} B")
+    } else if v < 10.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
     }
 }
 
@@ -722,6 +859,7 @@ mod tests {
             is_dir: d,
             modified: t(m),
             size: sz,
+            up: false,
         };
         let mut v = vec![e("b.txt", false, 5, 10), e("A", true, 1, 0), e("c.png", false, 9, 99)];
         sort_entries(&mut v, PortalSort::Name);
@@ -736,5 +874,43 @@ mod tests {
         let mut opaque = vec![1, 2, 3, 0];
         fix_alpha(&mut opaque);
         assert_eq!(opaque[3], 255);
+    }
+
+    #[test]
+    fn sizes_are_human_readable() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(25 * 1024 * 1024), "25 MB");
+    }
+
+    #[test]
+    fn browsing_subfolders_and_back() {
+        let root = std::env::temp_dir().join(format!("wdo-portal-test-{}", std::process::id()));
+        let sub = root.join("photos").join("2026");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        std::fs::write(sub.join("pic.png"), b"x").unwrap();
+        let cfg = PortalConfig {
+            folder: root.clone(),
+            sort: PortalSort::Name,
+            show_hidden: false,
+            cell: (91, 98),
+            icon_px: 48,
+            padding: 12,
+            title_h: 30,
+            list: false,
+        };
+        let mut v = PortalView::new(cfg);
+        assert!(v.entries.iter().all(|e| !e.up), "no Back tile at the top folder");
+        assert!(v.navigate(sub.clone()));
+        assert_eq!(v.breadcrumb(), vec!["photos".to_string(), "2026".to_string()]);
+        assert!(v.entries[0].up && v.entries[0].path == root.join("photos"));
+        assert!(v.entries.iter().any(|e| e.label == "pic.png"));
+        assert!(!v.navigate(std::env::temp_dir()), "can't leave the configured folder");
+        assert!(v.back());
+        assert!(v.back());
+        assert!(!v.back());
+        assert_eq!(v.current(), root.as_path());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

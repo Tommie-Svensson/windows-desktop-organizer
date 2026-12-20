@@ -2,7 +2,7 @@
 //! and from the tray: create, rename, recolour, opacity, default group, folder-view options, delete.
 
 use anyhow::Result;
-use wdo_core::model::{Group, GroupKind, PortalSort};
+use wdo_core::model::{Group, GroupKind, PortalLayout, PortalSort};
 use wdo_core::ops;
 use wdo_core::{GroupId, ItemRef, Point, Rect, Size};
 use wdo_platform::dialogs;
@@ -26,6 +26,12 @@ const GM_OPACITY_BASE: u32 = 2200;
 const GM_SORT_BASE: u32 = 2300;
 const GM_ICON_SIZE_BASE: u32 = 2400;
 const GM_FIT: u32 = 2010;
+const GM_NOTE_EDIT: u32 = 2011;
+const GM_NEW_NOTE: u32 = 2012;
+const GM_LAYOUT_ICONS: u32 = 2013;
+const GM_LAYOUT_LIST: u32 = 2014;
+const GM_NOTE_FONT_BASE: u32 = 2500;
+const NOTE_FONTS: [(u32, &str); 4] = [(13, "Small"), (16, "Medium"), (20, "Large"), (28, "Extra large")];
 const ICON_SIZES: [(u32, &str); 5] =
     [(32, "Small"), (48, "Medium"), (96, "Large"), (160, "Extra large"), (256, "Huge")];
 
@@ -115,10 +121,29 @@ impl App {
                 items.push(MenuItem::item(GM_FIT, "Fit size to icons"));
                 items.push(MenuItem::check(GM_DEFAULT, "New desktop files go here", g.default_for_new_items));
             }
-            GroupKind::FolderPortal { sort, show_hidden, icon_size, .. } => {
+            GroupKind::Note { font_size, .. } => {
+                items.push(MenuItem::Separator);
+                items.push(MenuItem::item(GM_NOTE_EDIT, "Edit text"));
+                items.push(MenuItem::Submenu {
+                    label: "Text size",
+                    items: NOTE_FONTS
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (px, l))| MenuItem::check(GM_NOTE_FONT_BASE + i as u32, l, px == font_size))
+                        .collect(),
+                });
+            }
+            GroupKind::FolderPortal { sort, show_hidden, icon_size, layout, .. } => {
                 items.push(MenuItem::Separator);
                 items.push(MenuItem::item(GM_PORTAL_OPEN, "Open folder in Explorer"));
                 items.push(MenuItem::item(GM_PORTAL_CHANGE, "Change folder…"));
+                items.push(MenuItem::Submenu {
+                    label: "View",
+                    items: vec![
+                        MenuItem::check(GM_LAYOUT_ICONS, "Icons", *layout == PortalLayout::Icons),
+                        MenuItem::check(GM_LAYOUT_LIST, "List (name, date, size)", *layout == PortalLayout::List),
+                    ],
+                });
                 items.push(MenuItem::Submenu {
                     label: "Sort by",
                     items: SORTS
@@ -141,6 +166,7 @@ impl App {
         items.push(MenuItem::Separator);
         items.push(MenuItem::item(GM_NEW, "New group"));
         items.push(MenuItem::item(GM_NEW_PORTAL, "New folder view…"));
+        items.push(MenuItem::item(GM_NEW_NOTE, "New note"));
         items.push(MenuItem::Separator);
         items.push(MenuItem::item(GM_DELETE, "Delete group…"));
 
@@ -171,6 +197,28 @@ impl App {
             GM_PORTAL_CHANGE => self.change_portal_folder(gid),
             GM_HIDDEN => self.update_portal(gid, |_, _, hidden| *hidden = !*hidden),
             GM_FIT => self.fit_to_icons(gid),
+            GM_NOTE_EDIT => self.edit_note(gid),
+            GM_NEW_NOTE => self.new_note(at),
+            GM_LAYOUT_ICONS | GM_LAYOUT_LIST => {
+                let l = if cmd == GM_LAYOUT_LIST { PortalLayout::List } else { PortalLayout::Icons };
+                if let Some(g) = self.doc.group_mut(gid)
+                    && let GroupKind::FolderPortal { layout, .. } = &mut g.kind
+                {
+                    *layout = l;
+                }
+                self.save("change")?;
+                self.restyle(gid)
+            }
+            c if (GM_NOTE_FONT_BASE..GM_NOTE_FONT_BASE + NOTE_FONTS.len() as u32).contains(&c) => {
+                let px = NOTE_FONTS[(c - GM_NOTE_FONT_BASE) as usize].0;
+                if let Some(g) = self.doc.group_mut(gid)
+                    && let GroupKind::Note { font_size, .. } = &mut g.kind
+                {
+                    *font_size = px;
+                }
+                self.save("change")?;
+                self.restyle(gid)
+            }
             c if (GM_ICON_SIZE_BASE..GM_ICON_SIZE_BASE + ICON_SIZES.len() as u32).contains(&c) => {
                 let px = ICON_SIZES[(c - GM_ICON_SIZE_BASE) as usize].0;
                 if let Some(g) = self.doc.group_mut(gid)
@@ -300,6 +348,7 @@ impl App {
             GroupKind::FolderPortal { .. } => {
                 "Only the view is removed; the folder and its files are kept.".to_string()
             }
+            GroupKind::Note { .. } => "The note and its text are removed.".to_string(),
         };
         if !self.confirm(
             "Delete group",
@@ -406,6 +455,7 @@ impl App {
             sort: if downloads { PortalSort::Modified } else { PortalSort::Name },
             show_hidden: false,
             icon_size: wdo_core::model::default_icon_size(),
+            layout: PortalLayout::Icons,
         };
         g.style.color = self.next_color();
         g.style.opacity = 0.9;
@@ -415,6 +465,38 @@ impl App {
         tracing::info!(group = %title, folder = %folder.display(), "folder view created");
         self.save("change")?;
         self.rebuild()
+    }
+}
+
+impl App {
+    /// New sticky note near `at`; the editor opens right away.
+    pub(super) fn new_note(&mut self, at: POINT) -> Result<()> {
+        let Some(rect) = self.place_new(ops::NOTE_SIZE, Point::new(at.x, at.y)) else {
+            self.no_space();
+            return Ok(());
+        };
+        let title = (1..)
+            .map(|n| if n == 1 { "Note".to_string() } else { format!("Note {n}") })
+            .find(|t| !self.doc.groups.iter().any(|g| g.title.eq_ignore_ascii_case(t)))
+            .expect("unbounded");
+        let before = self.snapshot_with_loose_icons()?;
+        self.push_undo(format!("new note \"{title}\""), before);
+        let mut g = Group::new_icons(title.clone());
+        g.kind = GroupKind::Note { text: String::new(), font_size: wdo_core::model::default_note_font() };
+        let amber = PALETTE[2].1;
+        g.style.color = if self.doc.groups.iter().any(|x| x.style.color.eq_ignore_ascii_case(amber)) {
+            self.next_color()
+        } else {
+            amber.to_string()
+        };
+        g.style.opacity = 0.9;
+        let gid = g.id;
+        self.doc.groups.push(g);
+        engine_capture(self, gid, rect);
+        tracing::info!(group = %title, "note created");
+        self.save("change")?;
+        self.rebuild()?;
+        self.edit_note(gid)
     }
 }
 

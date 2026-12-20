@@ -431,6 +431,39 @@ pub fn snap_move(r: Rect, bounds: Rect, others: &[Rect], c: &SnapConfig) -> Rect
 
 /// The valid position (inside `bounds`, `gap` to all `others`) nearest to `r`, preferring tidy
 /// spots (aligned with / exactly beside other panels, at the screen margin).
+/// Where a block of selected groups that was dragged by `(dx, dy)` ends up.
+///
+/// `starts` are the groups' rectangles before the drag, `bounds_of` gives the work area for a
+/// rectangle, `others` are the groups that did not move. Accepted as-is when every moved group is
+/// inside its work area and `gap` away from the others; otherwise the block (its bounding box) is
+/// kept on one work area and moved to the nearest free spot. Returns the final offset, or `None`
+/// if there is no room (the caller moves everything back).
+pub fn place_block(
+    starts: &[Rect],
+    dx: i32,
+    dy: i32,
+    bounds_of: impl Fn(Rect) -> Rect,
+    others: &[Rect],
+    gap: i32,
+) -> Option<(i32, i32)> {
+    let moved =
+        |dx: i32, dy: i32| -> Vec<Rect> { starts.iter().map(|r| Rect::new(r.x + dx, r.y + dy, r.w, r.h)).collect() };
+    let fits = |rs: &[Rect]| rs.iter().all(|r| spaced_ok(*r, bounds_of(*r), others, gap));
+    if fits(&moved(dx, dy)) {
+        return Some((dx, dy));
+    }
+    let rs = moved(dx, dy);
+    let (x0, y0) = (rs.iter().map(|r| r.x).min()?, rs.iter().map(|r| r.y).min()?);
+    let (x1, y1) = (rs.iter().map(|r| r.right()).max()?, rs.iter().map(|r| r.bottom()).max()?);
+    let block = Rect::new(x0, y0, x1 - x0, y1 - y0);
+    let bounds = bounds_of(block);
+    let clamped = block.clamp_into(&bounds);
+    let target =
+        if spaced_ok(clamped, bounds, others, gap) { clamped } else { nearest_free(clamped, bounds, others, gap)? };
+    let (fx, fy) = (dx + target.x - block.x, dy + target.y - block.y);
+    fits(&moved(fx, fy)).then_some((fx, fy))
+}
+
 pub fn nearest_free(r: Rect, bounds: Rect, others: &[Rect], gap: i32) -> Option<Rect> {
     let c = SnapConfig::new(gap);
     let ox: Vec<_> = others.iter().map(|o| (o.x, o.right(), o.y, o.bottom())).collect();
@@ -620,6 +653,27 @@ mod tests {
         let r = constrain_resize(start, true, false, 80, 0, &l);
         assert!(r.right() + 16 <= others[0].x, "{r:?}");
         assert_eq!(r.w, 479);
+    }
+
+    #[test]
+    fn block_moves_keep_groups_apart() {
+        let wa = Rect::new(0, 0, 2000, 1000);
+        let starts = [Rect::new(100, 100, 300, 200), Rect::new(416, 100, 300, 200)];
+        let other = [Rect::new(1200, 100, 300, 200)];
+        // free move: unchanged
+        assert_eq!(place_block(&starts, 50, 300, |_| wa, &other, 16), Some((50, 300)));
+        // dragged onto the other group: pushed to a free spot, both groups still 16 px apart from it
+        let (dx, dy) = place_block(&starts, 700, 0, |_| wa, &other, 16).unwrap();
+        for s in &starts {
+            let r = Rect::new(s.x + dx, s.y + dy, s.w, s.h);
+            assert!(spaced_ok(r, wa, &other, 16), "{r:?}");
+        }
+        // off-screen to the left: clamped back inside
+        let (dx, _) = place_block(&starts, -500, 0, |_| wa, &other, 16).unwrap();
+        assert!(starts[0].x + dx >= 0);
+        // no room at all
+        let full = [Rect::new(0, 0, 2000, 1000)];
+        assert_eq!(place_block(&starts, 10, 10, |_| wa, &full, 16), None);
     }
 
     #[test]

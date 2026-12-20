@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use wdo_core::engine::{self, Metrics};
-use wdo_core::model::IconPlacement;
+use wdo_core::model::{IconPlacement, PortalLayout};
 use wdo_core::store::{Retention, Store};
 use wdo_core::sync::{self as isync, IconObs, PanelArea};
 use wdo_core::{Document, GroupId, GroupKind, Point, Rect, Size, Topology};
@@ -27,8 +27,8 @@ use wdo_platform::desktop::DesktopView;
 use wdo_platform::host::{DesktopWindows, class_name, find_desktop_windows};
 use wdo_platform::monitors;
 use wdo_platform::panel::{
-    self as wpanel, GripKind, Panel, PanelStyle, WM_APP_GROUP_MENU, WM_APP_RESIZE_BEGIN, WM_APP_TITLE_DROPPED,
-    WM_APP_TITLE_MOVED, WM_APP_TITLE_RENAME, set_main_window,
+    self as wpanel, GripKind, NoteStyle, Panel, PanelStyle, WM_APP_GROUP_MENU, WM_APP_NOTE_EDIT, WM_APP_RESIZE_BEGIN,
+    WM_APP_TITLE_DROPPED, WM_APP_TITLE_MOVED, WM_APP_TITLE_RENAME, WM_APP_TITLE_SELECT, set_main_window,
 };
 use wdo_platform::portal::{self, PortalConfig, WM_APP_PORTAL_CHANGED};
 use wdo_platform::render::{GraphicsDevice, Rgba};
@@ -56,7 +56,6 @@ const TIMER_UPDATE_RESULT: usize = 8;
 const TIMER_DEFERRED: usize = 9;
 const TIMER_MCP: usize = 10;
 const TIMER_RESIZE: usize = 11;
-const TIMER_LIVE_ICONS: usize = 12;
 /// Retry delay when a message arrives while the app is busy (COM calls into Explorer pump messages).
 const RETRY_MS: u32 = 150;
 const CMD_ABOUT: u32 = 1001;
@@ -71,6 +70,7 @@ const CMD_MCP_COPY: u32 = 1009;
 const CMD_UNDO: u32 = 1010;
 const CMD_NEW_GROUP: u32 = 1011;
 const CMD_NEW_PORTAL: u32 = 1012;
+const CMD_NEW_NOTE: u32 = 1013;
 /// Edit group N (index into `doc.groups`) = CMD_EDIT_GROUP + N.
 const CMD_EDIT_GROUP: u32 = 1300;
 const CMD_THEME_BASE: u32 = 3000;
@@ -125,15 +125,24 @@ pub fn portal_cell(icon_px: i32, m: &Metrics) -> (i32, i32) {
     ((icon_px + 28).max(m.icon_cell.w), icon_px + 50)
 }
 
+/// Folder-view list layout: row height and icon size.
+pub const LIST_ROW: i32 = 32;
+pub const LIST_ICON: i32 = 24;
+
 /// Size grid of a group (resize snapping / "fit to icons").
 fn size_grid(g: &wdo_core::model::Group) -> engine::SizeGrid {
     let m = metrics();
+    let base = Size::new(2 * m.padding, m.title_height + m.padding);
     match &g.kind {
         GroupKind::Icons => engine::SizeGrid::icons(&m),
+        GroupKind::FolderPortal { layout: PortalLayout::List, .. } => {
+            engine::SizeGrid { base, cell: Size::new(8, LIST_ROW) }
+        }
         GroupKind::FolderPortal { icon_size, .. } => {
             let (cw, ch) = portal_cell(*icon_size as i32, &m);
-            engine::SizeGrid { base: Size::new(2 * m.padding, m.title_height + m.padding), cell: Size::new(cw, ch) }
+            engine::SizeGrid { base, cell: Size::new(cw, ch) }
         }
+        GroupKind::Note { .. } => engine::SizeGrid { base, cell: Size::new(8, 8) },
     }
 }
 
@@ -163,15 +172,12 @@ struct App {
     mcp_rx: Option<std::sync::mpsc::Receiver<UiRequest>>,
     /// Documents to return to for "undo" (latest last), from AI changes and setup restores.
     undo: Vec<(String, Document)>,
-    /// Icons following a group that is being moved / resized.
-    live: Option<LiveIcons>,
-}
-
-/// Member icons of a group being dragged (looked up once per drag).
-struct LiveIcons {
-    key: isize,
-    members: Vec<wdo_platform::desktop::DesktopIcon>,
-    last: Rect,
+    /// Icons following groups that are being moved / resized: panel key -> (members, last rect).
+    live: HashMap<isize, (Vec<wdo_platform::desktop::DesktopIcon>, Rect)>,
+    /// Desktop icons as of the last sync (indices + positions; for live feedback while dragging).
+    icon_cache: Vec<wdo_platform::desktop::DesktopIcon>,
+    /// Groups selected with Ctrl+click on their titles (panel keys); they move together.
+    selection: HashSet<isize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,8 +192,6 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     // Inputs that may arrive while `APP` is borrowed (re-entrancy); consumed by the next handler run.
     static PENDING_DROP: Cell<Option<Point>> = const { Cell::new(None) };
-    /// Title strip of the group being dragged (its icons follow on `TIMER_LIVE_ICONS`).
-    static LIVE_TITLE: Cell<isize> = const { Cell::new(0) };
     static PENDING_TITLES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static PENDING_UPDATE_USER: Cell<bool> = const { Cell::new(false) };
     static TRAY_READD: Cell<bool> = const { Cell::new(false) };
@@ -242,16 +246,24 @@ fn panel_style(g: &wdo_core::model::Group) -> PanelStyle {
     let m = metrics();
     let fill = Rgba::from_hex(&g.style.color, g.style.opacity).unwrap_or(Rgba(0.2, 0.2, 0.2, g.style.opacity));
     let portal = match &g.kind {
-        GroupKind::FolderPortal { path, sort, show_hidden, icon_size } => Some(PortalConfig {
-            folder: PathBuf::from(path),
-            sort: *sort,
-            show_hidden: *show_hidden,
-            cell: portal_cell(*icon_size as i32, &m),
-            icon_px: *icon_size as i32,
-            padding: m.padding,
-            title_h: m.title_height,
-        }),
-        GroupKind::Icons => None,
+        GroupKind::FolderPortal { path, sort, show_hidden, icon_size, layout } => {
+            let list = *layout == PortalLayout::List;
+            Some(PortalConfig {
+                folder: PathBuf::from(path),
+                sort: *sort,
+                show_hidden: *show_hidden,
+                cell: if list { (0, LIST_ROW) } else { portal_cell(*icon_size as i32, &m) },
+                icon_px: if list { LIST_ICON } else { *icon_size as i32 },
+                padding: m.padding,
+                title_h: m.title_height,
+                list,
+            })
+        }
+        _ => None,
+    };
+    let note = match &g.kind {
+        GroupKind::Note { text, font_size } => Some(NoteStyle { text: text.clone(), font_px: *font_size as f32 }),
+        _ => None,
     };
     PanelStyle {
         fill,
@@ -260,6 +272,7 @@ fn panel_style(g: &wdo_core::model::Group) -> PanelStyle {
         radius: 8.0,
         title_height: m.title_height,
         portal,
+        note,
     }
 }
 
@@ -270,6 +283,8 @@ fn lighten(c: Rgba, t: f32) -> Rgba {
 impl App {
     fn rebuild(&mut self) -> Result<()> {
         self.panels.clear(); // Drop destroys the windows
+        self.selection.clear();
+        self.live.clear();
         self.topo = monitors::current_topology().context("reading monitor topology")?;
         let resolved = engine::resolve(&self.doc, &self.topo, &metrics());
         tracing::info!(topology = %self.topo.id().short_hash(), source = ?resolved.source, groups = resolved.groups.len(), "rebuild");
@@ -419,6 +434,7 @@ impl App {
         let icons = self.view()?.icons()?;
         let spacing = self.view()?.spacing().ok();
         self.update_zones(&icons, spacing);
+        self.icon_cache = icons.clone();
         self.last_count = icons.len() as i32;
         self.known = Some(icons.iter().map(|i| i.parsing_name.to_lowercase()).collect());
         self.last_pos = icons.iter().map(|i| (i.parsing_name.to_lowercase(), i.pos)).collect();
@@ -485,53 +501,157 @@ impl App {
         Ok(())
     }
 
-    fn on_title_moved(&self, title: HWND) {
-        if let Some((_, p, _)) = self.panels.get(&(title.0 as isize)) {
-            p.follow_title();
-            // Move the group's icons along (on a timer: needs `&mut self` and COM calls).
-            if LIVE_TITLE.with(Cell::get) != title.0 as isize {
-                LIVE_TITLE.with(|c| c.set(title.0 as isize));
-                unsafe { SetTimer(Some(self.main), TIMER_LIVE_ICONS, 30, None) };
-            }
+    /// Panels moving together with the dragged title `key`: the whole multi-selection when the
+    /// dragged group is part of it, else just `key`.
+    fn moving_keys(&self, key: isize) -> Vec<isize> {
+        if self.selection.len() > 1 && self.selection.contains(&key) {
+            self.selection.iter().copied().filter(|k| self.panels.contains_key(k)).collect()
+        } else {
+            vec![key]
         }
     }
 
-    /// Re-place the icons of the panel `key` for its current (moving / resizing) rectangle.
-    /// Member icons are looked up once per drag; later ticks only send positions.
-    fn live_icons(&mut self, key: isize) -> Result<()> {
-        let Some((gid, p, collapsed)) = self.panels.get(&key) else { return Ok(()) };
-        if *collapsed {
-            return Ok(());
+    fn on_title_moved(&mut self, title: HWND) {
+        let key = title.0 as isize;
+        let Some((_, p, _)) = self.panels.get(&key) else { return };
+        p.follow_title();
+        if wpanel::moving_title() != key {
+            return; // moved by us (multi-move, MCP), not by the user
         }
-        let (gid, rect) = (*gid, p.rect());
-        if self.live.as_ref().map(|l| l.key) != Some(key) {
-            let Some(g) = self.doc.group(gid).filter(|g| g.kind == GroupKind::Icons) else { return Ok(()) };
-            let items: Vec<String> = g.items.iter().map(|i| i.0.to_lowercase()).collect();
-            let icons = self.view()?.icons()?;
-            let members = items
-                .iter()
-                .filter_map(|it| icons.iter().find(|i| i.parsing_name.to_lowercase() == *it).cloned())
-                .collect();
-            self.live = Some(LiveIcons { key, members, last: Rect::default() });
+        // Selected groups follow the dragged one by the same offset.
+        let (now, start) = (p.rect(), p.committed());
+        let (dx, dy) = (now.x - start.x, now.y - start.y);
+        let keys = self.moving_keys(key);
+        for k in &keys {
+            if *k != key
+                && let Some((_, o, _)) = self.panels.get(k)
+            {
+                let c = o.committed();
+                let _ = o.set_rect(Rect::new(c.x + dx, c.y + dy, c.w, c.h));
+            }
         }
-        let Some(live) = self.live.as_mut() else { return Ok(()) };
-        if live.last == rect {
-            return Ok(());
+        self.live_icons(&keys);
+    }
+
+    /// Move the icons of the panels `keys` along with their current (moving / resizing)
+    /// rectangles. Uses the icon list from the last sync and posts the positions to Explorer
+    /// without waiting (smooth); the drop re-places them through the shell API.
+    fn live_icons(&mut self, keys: &[isize]) {
+        let m = metrics();
+        let mut moves: Vec<(wdo_platform::desktop::DesktopIcon, Point)> = Vec::new();
+        for key in keys {
+            let Some((gid, p, collapsed)) = self.panels.get(key) else { continue };
+            if *collapsed {
+                continue;
+            }
+            let rect = p.rect();
+            if !self.live.contains_key(key) {
+                let Some(g) = self.doc.group(*gid).filter(|g| g.kind == GroupKind::Icons) else { continue };
+                let members: Vec<_> = g
+                    .items
+                    .iter()
+                    .filter_map(|it| self.icon_cache.iter().find(|i| it.matches(&i.parsing_name)).cloned())
+                    .collect();
+                self.live.insert(*key, (members, Rect::default()));
+            }
+            let Some((members, last)) = self.live.get_mut(key) else { continue };
+            if *last == rect {
+                continue;
+            }
+            *last = rect;
+            let slots = engine::icon_slots(rect, members.len(), &m);
+            moves.extend(members.iter().cloned().zip(slots));
         }
-        live.last = rect;
-        let members = live.members.clone();
-        let slots = engine::icon_slots(rect, members.len(), &metrics());
-        let moves: Vec<_> = members.iter().zip(slots).collect();
-        self.view()?.set_positions(&moves)?;
-        Ok(())
+        if moves.is_empty() {
+            return;
+        }
+        let refs: Vec<_> = moves.iter().map(|(i, p)| (i, *p)).collect();
+        if let Ok(v) = self.view() {
+            v.post_positions(&refs);
+        }
     }
 
     fn end_live_icons(&mut self) {
-        self.live = None;
-        LIVE_TITLE.with(|c| c.set(0));
-        unsafe {
-            let _ = KillTimer(Some(self.main), TIMER_LIVE_ICONS);
+        self.live.clear();
+    }
+
+    /// Ctrl+click on a title toggles the group in the multi-selection; a plain press on a group
+    /// outside the selection (or a click on the desktop, `key` 0) clears it.
+    fn on_title_select(&mut self, key: isize, ctrl: bool) {
+        if ctrl && self.panels.contains_key(&key) {
+            if !self.selection.remove(&key) {
+                self.selection.insert(key);
+            }
+        } else if !self.selection.contains(&key) {
+            self.selection.clear();
         }
+        for (k, (_, p, _)) in &self.panels {
+            p.set_selected(self.selection.contains(k));
+        }
+    }
+
+    /// End of a multi-selection drag: place the whole block (keeping spacing), or move it back.
+    fn drop_selection(&mut self, key: isize, keys: Vec<isize>) -> Result<()> {
+        let Some((_, p, _)) = self.panels.get(&key) else { return Ok(()) };
+        let (now, start) = (p.rect(), p.committed());
+        let (dx, dy) = (now.x - start.x, now.y - start.y);
+        let starts: Vec<Rect> = keys.iter().filter_map(|k| self.panels.get(k)).map(|(_, p, _)| p.committed()).collect();
+        let others: Vec<Rect> =
+            self.panels.iter().filter(|(k, _)| !keys.contains(k)).map(|(_, (_, p, _))| p.rect()).collect();
+        let gap = self.settings.panel_spacing;
+        let placed = engine::place_block(&starts, dx, dy, |r| self.bounds_for(r), &others, gap);
+        let (fx, fy) = placed.unwrap_or((0, 0));
+        let mut gids = Vec::new();
+        for k in &keys {
+            let Some((gid, p, collapsed)) = self.panels.get(k) else { continue };
+            let c = p.committed();
+            let r = Rect::new(c.x + fx, c.y + fy, c.w, c.h);
+            p.set_rect(r)?;
+            p.set_committed(r);
+            engine::capture_group(&mut self.doc, &self.topo, *gid, r, *collapsed);
+            gids.push(*gid);
+        }
+        if placed.is_none() {
+            tracing::info!("multi-move rejected: no free spot");
+            if let Some(t) = &self.tray {
+                t.notify("No room there", "The groups were moved back. Drop them on a free area of the desktop.");
+            }
+        } else {
+            tracing::info!(groups = keys.len(), dx = fx, dy = fy, "groups moved together");
+            self.save("change")?;
+        }
+        self.arrange_icons(&gids)?;
+        self.sync_icons()
+    }
+
+    /// Edit a note's text in place.
+    pub(super) fn edit_note(&mut self, gid: GroupId) -> Result<()> {
+        let Some(g) = self.doc.group(gid).cloned() else { return Ok(()) };
+        let GroupKind::Note { text, font_size } = &g.kind else { return Ok(()) };
+        let Some(rect) = self.panels.values().find(|(x, _, _)| *x == gid).map(|(_, p, _)| p.rect()) else {
+            return Ok(());
+        };
+        let th = metrics().title_height;
+        let body = Rect::new(rect.x, rect.y + th, rect.w, rect.h - th);
+        // Opaque version of the note colour over the dark desktop tint.
+        let fill = Rgba::from_hex(&g.style.color, g.style.opacity).unwrap_or(Rgba(0.4, 0.4, 0.4, 1.0));
+        let mix = |c: f32| ((c * fill.3 + 0.125 * (1.0 - fill.3)) * 255.0).round().clamp(0.0, 255.0) as u32;
+        let rgb = (mix(fill.0) << 16) | (mix(fill.1) << 8) | mix(fill.2);
+        let Some(new) = wdo_platform::noteedit::edit_note(body, text, rgb, *font_size as i32) else { return Ok(()) };
+        if new == *text {
+            return Ok(());
+        }
+        if let Some(g) = self.doc.group_mut(gid)
+            && let GroupKind::Note { text, .. } = &mut g.kind
+        {
+            *text = new;
+        }
+        tracing::info!(group = %g.title, "note edited");
+        self.save("change")?;
+        if let (Some(g), Some((_, p, _))) = (self.doc.group(gid), self.panels.values().find(|(x, _, _)| *x == gid)) {
+            p.restyle(&panel_style(g))?;
+        }
+        Ok(())
     }
 
     /// Work area of the monitor holding most of `r`.
@@ -547,6 +667,10 @@ impl App {
     fn on_title_dropped(&mut self, title: HWND) -> Result<()> {
         let key = title.0 as isize;
         self.end_live_icons();
+        let keys = self.moving_keys(key);
+        if keys.len() > 1 {
+            return self.drop_selection(key, keys);
+        }
         let Some((gid, p, collapsed)) = self.panels.get(&key) else { return Ok(()) };
         let (gid, mut rect, collapsed) = (*gid, p.rect(), *collapsed);
         // Keep groups on-screen (inside the work area), never overlapping and `spacing` apart:
@@ -620,7 +744,8 @@ impl App {
         if let Some((_, p, _)) = self.panels.get(&d.key) {
             p.set_rect(r)?;
         }
-        self.live_icons(d.key)
+        self.live_icons(&[d.key]);
+        Ok(())
     }
 
     fn on_resize_end(&mut self) -> Result<()> {
@@ -817,7 +942,11 @@ impl App {
                 json!({
                     "id": g.id.to_string(),
                     "title": g.title,
-                    "type": match &g.kind { GroupKind::Icons => json!("icons"), GroupKind::FolderPortal { path, sort, show_hidden, icon_size } => json!({"folder_portal": path, "sort": sort, "show_hidden": show_hidden, "icon_size": icon_size}) },
+                    "type": match &g.kind {
+                        GroupKind::Icons => json!("icons"),
+                        GroupKind::FolderPortal { path, sort, show_hidden, icon_size, layout } => json!({"folder_portal": path, "sort": sort, "show_hidden": show_hidden, "icon_size": icon_size, "layout": layout}),
+                        GroupKind::Note { text, font_size } => json!({"note": text, "font_size": font_size}),
+                    },
                     "color": g.style.color,
                     "opacity": g.style.opacity,
                     "monitor": mon.map(|m| if m.friendly_name.is_empty() { m.gdi_name.clone() } else { m.friendly_name.clone() }),
@@ -940,6 +1069,7 @@ impl App {
         let group_titles: Vec<String> = self.doc.groups.iter().map(|g| g.title.clone()).collect();
         items.push(MenuItem::item(CMD_NEW_GROUP, &new_label));
         items.push(MenuItem::item(CMD_NEW_PORTAL, "New folder view…"));
+        items.push(MenuItem::item(CMD_NEW_NOTE, "New note"));
         items.push(MenuItem::Submenu {
             label: "Edit group",
             items: group_titles.iter().enumerate().map(|(i, t)| MenuItem::item(CMD_EDIT_GROUP + i as u32, t)).collect(),
@@ -1080,6 +1210,10 @@ impl App {
                 let c = self.tray_target();
                 self.new_folder_view(c)
             }
+            CMD_NEW_NOTE => {
+                let c = self.tray_target();
+                self.new_note(c)
+            }
             c if (CMD_EDIT_GROUP..CMD_EDIT_GROUP + 1000).contains(&c) => {
                 match self.doc.groups.get((c - CMD_EDIT_GROUP) as usize).map(|g| g.id) {
                     Some(gid) => self.group_menu(gid, cursor_pos()),
@@ -1194,7 +1328,12 @@ impl App {
 
     fn save(&mut self, reason: &str) -> Result<()> {
         self.store.save_document(&self.doc)?;
-        self.store.backup(&self.doc, reason)?;
+        if reason == "change" {
+            // Frequent small edits: one automatic backup per 10 minutes is plenty.
+            self.store.backup_throttled(&self.doc, reason, time::Duration::minutes(10))?;
+        } else {
+            self.store.backup(&self.doc, reason)?;
+        }
         self.store.prune_backups(Retention::default())?;
         Ok(())
     }
@@ -1232,6 +1371,12 @@ fn on_mouse_up(hwnd: HWND, pt: POINT) {
     // Releases on our own title strips / resize grips end a group move/resize, not an icon drag.
     let on_desktop = matches!(cls.as_str(), "SysListView32" | "SHELLDLL_DefView") && Some(root) == progman;
     if on_desktop {
+        // A click on the desktop ends a group multi-selection (Ctrl keeps it).
+        let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
+        if !ctrl {
+            DEFERRED.with(|d| d.borrow_mut().push((WM_APP_TITLE_SELECT, 0, 0)));
+            unsafe { SetTimer(Some(hwnd), TIMER_DEFERRED, 1, None) };
+        }
         PENDING_DROP.with(|c| c.set(Some(Point::new(pt.x, pt.y))));
         unsafe { SetTimer(Some(hwnd), TIMER_SYNC, SYNC_DELAY_MS, None) };
     }
@@ -1257,28 +1402,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_TITLE_MOVED => {
             APP.with(|a| {
-                if let Ok(g) = a.try_borrow()
-                    && let Some(app) = g.as_ref()
+                if let Ok(mut g) = a.try_borrow_mut()
+                    && let Some(app) = g.as_mut()
                 {
                     app.on_title_moved(HWND(wp.0 as *mut _));
                 }
             });
             return LRESULT(0);
         }
-        WM_APP_RESIZE_BEGIN | WM_APP_GROUP_MENU | WM_APP_TITLE_RENAME => {
+        WM_APP_RESIZE_BEGIN | WM_APP_GROUP_MENU | WM_APP_TITLE_RENAME | WM_APP_TITLE_SELECT | WM_APP_NOTE_EDIT => {
             DEFERRED.with(|d| d.borrow_mut().push((msg, wp.0, lp.0)));
             unsafe { SetTimer(Some(hwnd), TIMER_DEFERRED, 1, None) };
-            return LRESULT(0);
-        }
-        WM_TIMER if wp.0 == TIMER_LIVE_ICONS => {
-            let key = LIVE_TITLE.with(Cell::get);
-            if key == 0 {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), wp.0);
-                }
-            } else {
-                let _ = with_app(|app| app.live_icons(key)); // skipped when busy; next tick catches up
-            }
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_RESIZE => {
@@ -1310,6 +1444,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         WM_APP_TITLE_RENAME => {
                             if let Some(gid) = app.gid_for_title(h) {
                                 app.rename_group(gid)?;
+                            }
+                        }
+                        WM_APP_TITLE_SELECT => app.on_title_select(w as isize, l != 0),
+                        WM_APP_NOTE_EDIT => {
+                            if let Some(gid) = app.gid_for_title(h) {
+                                app.edit_note(gid)?;
                             }
                         }
                         _ => {}
@@ -1610,7 +1750,9 @@ pub fn run() -> Result<()> {
         mcp: None,
         mcp_rx: None,
         undo: Vec::new(),
-        live: None,
+        live: HashMap::new(),
+        icon_cache: Vec::new(),
+        selection: HashSet::new(),
     };
     app.rebuild()?;
     if app.settings.mcp_enabled

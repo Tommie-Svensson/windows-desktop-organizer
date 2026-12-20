@@ -2,7 +2,7 @@
 
 Organise Windows 11 desktop icons into groups, with a **separate layout remembered for every monitor combination**. Unplug the laptop, connect the TV or start a Moonlight session, and the right layout comes back when that set of monitors returns.
 
-> Status: **0.4 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
+> Status: **0.5 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What works now
 - Colourful group panels drawn *behind* the real desktop icons (Windows 11 24H2+ desktop host).
@@ -12,7 +12,9 @@ Organise Windows 11 desktop icons into groups, with a **separate layout remember
 - Right-click empty space inside a group for its menu (right-click an icon for the normal Windows menu; hold Shift for the desktop menu).
 - Groups snap while moving (screen edges, aligned with or exactly one gap beside other groups, otherwise a grid) and resize in whole icon rows/columns; a configurable gap between groups is always kept (tray → Appearance → Space between groups). "Fit size to icons" in the group menu.
 - Manage groups on the desktop: right-click a title for Rename, Colour (palette or custom), Opacity, "New desktop files go here", New group, New folder view, Delete; double-click a title to rename. The tray has New group (from the selected desktop icons), New folder view and Edit group.
-- Live folder views (e.g. Downloads): icons and thumbnails, updates instantly when files change, mouse-wheel scrolling, double-click to open, right-click for the normal Explorer menu, drag files out; sort by name/date/type/size, hidden files optional, icon size Small → Huge (256 px thumbnails for image/video folders, loaded in the background).
+- Live folder views (e.g. Downloads): icons and thumbnails or a **list** (name, date, size), updates instantly when files change, scrolling (wheel or scrollbar), double-click to open, **double-click a folder to browse into it** (Back tile, mouse back button, breadcrumb in the title; Ctrl+double-click opens Explorer), right-click for the normal Explorer menu, drag files out, **drop files in** (onto the view or a subfolder tile; move/copy like Explorer); sort by name/date/type/size, hidden files optional, icon size Small → Huge.
+- **Sticky notes**: tray or group menu → New note; double-click to write, click elsewhere to finish; text size in the note's menu.
+- **Move several groups at once**: Ctrl+click their titles (they get a ✓), then drag one of them; click the desktop to clear the selection. Icons follow groups live while they are moved or resized.
 - Five saved setups (tray → Save current setup / Restore setup): all groups, layouts and loose icon positions; undo from the tray.
 - Optional AI access via an MCP server (tray → AI access) — see [docs/mcp.md](docs/mcp.md).
 - Tray icon: saved setups, undo, AI access, re-arrange icons, open data folder, start with Windows, check for updates / install update, about, quit.

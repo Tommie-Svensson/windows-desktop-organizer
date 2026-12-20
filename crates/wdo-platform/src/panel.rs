@@ -17,17 +17,21 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 const WM_MOUSELEAVE: u32 = 0x02A3;
+use std::path::PathBuf;
 use windows::Win32::Graphics::Gdi::{MapWindowPoints, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_CONTROL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetParent,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCAPTION, HWND_TOP, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_APP, WM_CONTEXTMENU, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
+    KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_HIDE,
+    SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CONTEXTMENU, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
+    WM_NCLBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WM_WINDOWPOSCHANGING, WM_XBUTTONUP, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_VISIBLE,
 };
 use windows_core::{PCWSTR, w};
 
@@ -50,6 +54,11 @@ pub const WM_APP_RESIZE_BEGIN: u32 = WM_APP + 3;
 pub const WM_APP_GROUP_MENU: u32 = WM_APP + 6;
 /// Double-click on a title strip. `wParam` = title HWND.
 pub const WM_APP_TITLE_RENAME: u32 = WM_APP + 7;
+/// Mouse pressed on a title strip. `wParam` = title HWND, `lParam` = 1 with Ctrl (toggle the
+/// group in the multi-selection, no move), 0 without (a move may follow).
+pub const WM_APP_TITLE_SELECT: u32 = WM_APP + 8;
+/// Double-click on a note: edit its text. `wParam` = title HWND.
+pub const WM_APP_NOTE_EDIT: u32 = WM_APP + 9;
 
 const ROLE_TITLE: isize = 1;
 const ROLE_BODY: isize = 2;
@@ -80,6 +89,11 @@ thread_local! {
     static SNAP: RefCell<Option<SnapContext>> = const { RefCell::new(None) };
     /// Title strip currently in a move loop (0 = none).
     static MOVING: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Title strip the user is dragging right now (0 = none).
+pub fn moving_title() -> isize {
+    MOVING.with(Cell::get)
 }
 
 /// Enable/disable and configure snapping of dragged panels.
@@ -114,7 +128,9 @@ fn snap_dragged(title: HWND, pos: &mut WINDOWPOS) {
         x * y
     };
     let Some(bounds) = ctx.work_areas.iter().max_by_key(|a| overlap(a)).copied() else { return };
-    let others: Vec<Rect> = panels.iter().filter(|p| p.title != title).map(|p| screen_rect_of(p)).collect();
+    // Groups moving along with this one (multi-selection) are not snap targets.
+    let others: Vec<Rect> =
+        panels.iter().filter(|p| p.title != title && !p.selected.get()).map(|p| screen_rect_of(p)).collect();
     let s = wdo_core::engine::snap_move(r, bounds, &others, &ctx.cfg);
     pos.x += s.x - r.x;
     pos.y += s.y - r.y;
@@ -187,7 +203,7 @@ fn client_point(lp: LPARAM) -> POINT {
 }
 
 /// Mouse input of a folder-view body. Returns `Some` if handled.
-fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+fn portal_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     let sh = shared_for(hwnd)?;
     sh.portal.as_ref()?;
     let (w, h) = sh.size.get();
@@ -269,10 +285,19 @@ fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
                 let mut pv = sh.portal.as_ref()?.borrow_mut();
                 let i = pv.hit(pt, w, h);
                 pv.selected = i;
-                pv.press = i.map(|i| (pt, i));
+                // The "Back" tile can't be dragged.
+                pv.press = i.filter(|&i| pv.entry(i).is_some_and(|e| !e.up)).map(|i| (pt, i));
             }
             sh.redraw_body();
             Some(LRESULT(0))
+        }
+        // Mouse "back" button: one folder up.
+        WM_XBUTTONUP => {
+            let back = (wp.0 >> 16) as u16 == 1 && sh.portal.as_ref()?.borrow_mut().back();
+            if back {
+                let _ = sh.redraw_all();
+            }
+            Some(LRESULT(1))
         }
         WM_TIMER => {
             let dragging = sh.portal.as_ref()?.borrow().sb_drag.is_some();
@@ -300,19 +325,28 @@ fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_LBUTTONDBLCLK => {
-            let path = {
+            let entry = {
                 let pv = sh.portal.as_ref()?.borrow();
-                pv.hit(pt, w, h).and_then(|i| pv.entry(i)).map(|e| e.path.clone())
+                pv.hit(pt, w, h).and_then(|i| pv.entry(i)).map(|e| (e.path.clone(), e.is_dir, e.up))
             };
-            if let Some(p) = path {
-                portal::open_item(&p);
+            // Folders open inside the view (Ctrl+double-click: in Explorer instead).
+            let ctrl = wp.0 & MK_CONTROL.0 as usize != 0;
+            match entry {
+                Some((p, true, up)) if up || !ctrl => {
+                    let moved = sh.portal.as_ref()?.borrow_mut().navigate(p);
+                    if moved {
+                        let _ = sh.redraw_all();
+                    }
+                }
+                Some((p, _, _)) => portal::open_item(&p),
+                None => {}
             }
             Some(LRESULT(0))
         }
         WM_RBUTTONUP => {
             let path = {
                 let mut pv = sh.portal.as_ref()?.borrow_mut();
-                let i = pv.hit(pt, w, h);
+                let i = pv.hit(pt, w, h).filter(|&i| pv.entry(i).is_some_and(|e| !e.up));
                 pv.selected = i;
                 i.and_then(|i| pv.entry(i)).map(|e| e.path.clone())
             };
@@ -325,6 +359,27 @@ fn portal_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
                 }
                 None => post_main_lp(WM_APP_GROUP_MENU, sh.title, pack_point(screen())),
             }
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+/// Mouse input of a note body: double-click edits, right-click opens the group menu.
+fn note_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
+    let sh = shared_for(hwnd)?;
+    sh.style.borrow().note.as_ref()?;
+    match msg {
+        WM_LBUTTONDBLCLK => {
+            post_main(WM_APP_NOTE_EDIT, sh.title);
+            Some(LRESULT(0))
+        }
+        WM_RBUTTONUP => {
+            let mut p = [client_point(lp)];
+            unsafe {
+                MapWindowPoints(Some(hwnd), None, &mut p);
+            }
+            post_main_lp(WM_APP_GROUP_MENU, sh.title, pack_point(p[0]));
             Some(LRESULT(0))
         }
         _ => None,
@@ -377,6 +432,53 @@ pub fn deliver_thumbnails() {
     }
 }
 
+/// Folder a drop at screen point `pt` on the folder view `body` would go into; highlights a
+/// hovered subfolder. `None` if `body` is not a folder view.
+pub(crate) fn drop_folder(body: HWND, pt: POINT) -> Option<PathBuf> {
+    let sh = shared_for(body)?;
+    let (w, h) = sh.size.get();
+    let mut c = pt;
+    unsafe {
+        let _ = ScreenToClient(body, &mut c);
+    }
+    let (folder, hover, changed) = {
+        let mut pv = sh.portal.as_ref()?.try_borrow_mut().ok()?;
+        let (folder, hover) = pv.drop_folder_at(c, w, h);
+        let changed = pv.hover != hover;
+        pv.hover = hover;
+        (folder, hover, changed)
+    };
+    let _ = hover;
+    if changed {
+        sh.redraw_body();
+    }
+    Some(folder)
+}
+
+/// Drag left the folder view: clear the drop highlight.
+pub(crate) fn drop_leave(body: HWND) {
+    if let Some(sh) = shared_for(body)
+        && let Some(p) = &sh.portal
+    {
+        if let Ok(mut pv) = p.try_borrow_mut() {
+            pv.hover = None;
+        }
+        sh.redraw_body();
+    }
+}
+
+/// Show or hide all panels (quick-hide follows the desktop icons).
+impl Panel {
+    pub fn set_visible(&self, visible: bool) {
+        let cmd = if visible { SW_SHOWNA } else { SW_HIDE };
+        unsafe {
+            for h in [self.body, self.title, self.grips[0], self.grips[1], self.grips[2]] {
+                let _ = ShowWindow(h, cmd);
+            }
+        }
+    }
+}
+
 /// True if `hwnd` is the body of a folder view.
 pub fn is_portal_body(hwnd: HWND) -> bool {
     shared_for(hwnd).is_some_and(|s| s.portal.is_some())
@@ -405,6 +507,13 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 snap_dragged(hwnd, pos);
             }
         }
+        WM_NCLBUTTONDOWN if role == ROLE_TITLE => {
+            let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+            post_main_lp(WM_APP_TITLE_SELECT, hwnd, LPARAM(ctrl as isize));
+            if ctrl {
+                return LRESULT(0); // Ctrl+click only (de)selects
+            }
+        }
         WM_NCLBUTTONDBLCLK if role == ROLE_TITLE => {
             // Also prevents DefWindowProc from "maximizing" the child on a caption double-click.
             post_main(WM_APP_TITLE_RENAME, hwnd);
@@ -416,7 +525,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         }
         WM_NCRBUTTONDOWN | WM_CONTEXTMENU if role == ROLE_TITLE => return LRESULT(0),
         _ if role == ROLE_BODY => {
-            if let Some(r) = portal_input(hwnd, msg, lp) {
+            if let Some(r) = portal_input(hwnd, msg, wp, lp) {
+                return r;
+            }
+            if let Some(r) = note_input(hwnd, msg, lp) {
                 return r;
             }
         }
@@ -481,6 +593,14 @@ pub struct PanelStyle {
     pub title_height: i32,
     /// `Some` = live folder view in the body (the body then sits above the icons and takes input).
     pub portal: Option<PortalConfig>,
+    /// `Some` = sticky note (body above the icons, double-click to edit).
+    pub note: Option<NoteStyle>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoteStyle {
+    pub text: String,
+    pub font_px: f32,
 }
 
 /// State shared with the window procedure.
@@ -491,6 +611,8 @@ struct Shared {
     style: RefCell<PanelStyle>,
     surfaces: RefCell<Surfaces>,
     portal: Option<RefCell<PortalView>>,
+    /// Part of the multi-selection (title highlighted, moves together).
+    selected: Cell<bool>,
 }
 
 impl Shared {
@@ -502,7 +624,10 @@ impl Shared {
                 Ok(mut pv) => pv.draw(&s.body, style.fill, style.radius),
                 Err(_) => Ok(()),
             },
-            None => s.body.draw_body(style.fill, style.radius, None),
+            None => match &style.note {
+                Some(n) => s.body.draw_note(style.fill, style.radius, style.title_height as f32, &n.text, n.font_px),
+                None => s.body.draw_body(style.fill, style.radius, None),
+            },
         };
         if let Err(e) = r {
             tracing::warn!(error = %e, "drawing panel body failed");
@@ -513,7 +638,19 @@ impl Shared {
         {
             let s = self.surfaces.borrow();
             let style = self.style.borrow();
-            s.title.draw_title(style.title_fill, &style.title, style.radius)?;
+            // Folder views browsing a subfolder show the path: "Downloads › photos › 2026".
+            let crumbs = self.portal.as_ref().map(|p| p.borrow().breadcrumb()).unwrap_or_default();
+            let title =
+                std::iter::once(style.title.as_str()).chain(crumbs.iter().map(String::as_str)).collect::<Vec<_>>();
+            let mut text = title.join("  ›  ");
+            let mut fill = style.title_fill;
+            if self.selected.get() {
+                // Selected for a multi-move: brighter, opaque strip with a check mark.
+                let t = 0.45;
+                fill = Rgba(fill.0 + (1.0 - fill.0) * t, fill.1 + (1.0 - fill.1) * t, fill.2 + (1.0 - fill.2) * t, 1.0);
+                text = format!("✓  {text}");
+            }
+            s.title.draw_title(fill, &text, style.radius)?;
             s.right.fill(INVISIBLE)?;
             s.bottom.fill(INVISIBLE)?;
             s.corner.draw_grip(Rgba(1.0, 1.0, 1.0, 0.75))?;
@@ -614,7 +751,7 @@ impl Panel {
         let corner = create_child(host.progman, ROLE_GRIP_CORNER, l.corner)?;
         unsafe {
             // Icon groups: body below the icons. Folder views: above them (they take mouse input).
-            let after = if style.portal.is_some() { HWND_TOP } else { host.defview };
+            let after = if style.portal.is_some() || style.note.is_some() { HWND_TOP } else { host.defview };
             SetWindowPos(body, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
             for h in [title, right, bottom, corner] {
                 SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
@@ -640,8 +777,13 @@ impl Panel {
             style: RefCell::new(style.clone()),
             surfaces: RefCell::new(surfaces),
             portal,
+            selected: Cell::new(false),
         });
         REGISTRY.with(|r| r.borrow_mut().insert(body.0 as isize, Rc::downgrade(&shared)));
+        if shared.portal.is_some() {
+            // Files dragged onto a folder view are moved/copied into the folder (like Explorer).
+            crate::droptarget::register(body);
+        }
         shared.redraw_all()?;
         Ok(Panel {
             title,
@@ -673,6 +815,9 @@ impl Panel {
                     pv.clear_icons();
                 }
                 pv.cfg = cfg.clone();
+                if folder_changed || !pv.current().starts_with(&cfg.folder) {
+                    pv.reset_to_root();
+                }
                 pv.scroll = 0;
                 pv.reload();
                 if folder_changed {
@@ -686,6 +831,17 @@ impl Panel {
 
     pub fn is_portal(&self) -> bool {
         self.shared.portal.is_some()
+    }
+
+    /// Mark as part of the multi-selection (redraws the title strip).
+    pub fn set_selected(&self, on: bool) {
+        if self.shared.selected.replace(on) != on {
+            let _ = self.shared.redraw_all();
+        }
+    }
+
+    pub fn is_selected(&self) -> bool {
+        self.shared.selected.get()
     }
 
     pub fn committed(&self) -> Rect {
@@ -763,6 +919,9 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         REGISTRY.with(|r| r.borrow_mut().remove(&(self.body.0 as isize)));
+        if self.shared.portal.is_some() {
+            crate::droptarget::revoke(self.body);
+        }
         unsafe {
             for h in [self.title, self.body, self.grips[0], self.grips[1], self.grips[2]] {
                 let _ = DestroyWindow(h);

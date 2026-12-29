@@ -2,7 +2,7 @@
 
 Organise Windows 11 desktop icons into groups, with a **separate layout remembered for every monitor combination**. Unplug the laptop, connect the TV or start a Moonlight session, and the right layout comes back when that set of monitors returns.
 
-> Status: **0.5 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
+> Status: **0.6 — early but usable** for the author's own desktop. See [docs/roadmap.md](docs/roadmap.md).
 
 ## What works now
 - Colourful group panels drawn *behind* the real desktop icons (Windows 11 24H2+ desktop host).
@@ -15,7 +15,7 @@ Organise Windows 11 desktop icons into groups, with a **separate layout remember
 - Live folder views (e.g. Downloads): icons and thumbnails or a **list** (name, date, size), updates instantly when files change, scrolling (wheel or scrollbar), double-click to open, **double-click a folder to browse into it** (Back tile, mouse back button, breadcrumb in the title; Ctrl+double-click opens Explorer), right-click for the normal Explorer menu, drag files out, **drop files in** (onto the view or a subfolder tile; move/copy like Explorer); sort by name/date/type/size, hidden files optional, icon size Small → Huge.
 - **Sticky notes**: tray or group menu → New note; double-click to write, click elsewhere to finish; text size in the note's menu.
 - **Move several groups at once**: Ctrl+click their titles (they get a ✓), then drag one of them; click the desktop to clear the selection. Icons follow groups live while they are moved or resized.
-- Five saved setups (tray → Save current setup / Restore setup): all groups, layouts and loose icon positions; undo from the tray.
+- Saved setups, as many as you like (tray → Save current setup → As new setup… / Replace; Restore setup; Manage setups → Rename / Delete): all groups, layouts and loose icon positions; undo from the tray.
 - Optional AI access via an MCP server (tray → AI access) — see [docs/mcp.md](docs/mcp.md).
 - Tray icon: saved setups, undo, AI access, re-arrange icons, open data folder, start with Windows, check for updates / install update, about, quit.
 - Per-user install with automatic updates from GitHub Releases.
@@ -23,6 +23,8 @@ Organise Windows 11 desktop icons into groups, with a **separate layout remember
 ## Planned features (first release)
 - Groups that hold the real desktop icons. Drag icons in from the desktop.
 - One layout per monitor topology. Monitors are identified by their EDID/connector device path, not by the `\\.\DISPLAYn` numbers Windows reshuffles.
+- Hot-plug: when monitors come and go (unplugged, Sunshine/Moonlight virtual display, sleep/wake, taskbar or scale changes) the app waits for Windows to settle, then shows that setup's own layout. A setup seen for the first time gets a layout of its own built from the others: groups whose monitor is gone move to free space on the remaining screens (they are only collapsed when there is no room), and reconnecting all monitors brings the original layout back untouched. Loose icons are remembered per setup too, and icons Explorer pushes under a group are moved out instead of being added to it.
+- Sticky notes scroll (mouse wheel or scrollbar) when the text is longer than the note.
 - Named layouts, automatic rotating backups and undo.
 - Folder portal: a group that shows a live view of any folder.
 - Tray icon, start with Windows, per-user installer with auto-update from GitHub Releases.
@@ -38,6 +40,7 @@ WindowsDesktopOrganizer                  # run the organizer (normally started b
 WindowsDesktopOrganizer quit             # ask the running organizer to exit
 WindowsDesktopOrganizer sync [--at x,y]  # make the running organizer re-read icon positions
 WindowsDesktopOrganizer diag monitors    # stable monitor keys + topology fingerprint
+WindowsDesktopOrganizer diag simulate --without PHL   # dry run: where groups would go without a monitor
 WindowsDesktopOrganizer diag icons       # desktop icons and their positions
 ```
 Logs: `%APPDATA%\WindowsDesktopOrganizer\logs\`.

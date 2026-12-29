@@ -47,6 +47,9 @@ pub struct SyncOutcome {
     pub changed: BTreeSet<GroupId>,
     /// Icons to move back (name, position).
     pub bounce: Vec<(String, Point)>,
+    /// Loose icons that Explorer (not the user) put under a panel and that have no earlier spot
+    /// to go back to, e.g. after a monitor was disconnected. The caller moves them to free cells.
+    pub displaced: Vec<String>,
     /// Human-readable log of decisions.
     pub events: Vec<String>,
 }
@@ -143,18 +146,24 @@ pub fn sync(
             Some(_) => {} // group not visible: leave alone
             None => {
                 let is_new = known.is_some_and(|k| !k.contains(&key));
+                // Only a user drag (mouse released nearby) or a new file joins a group; icons
+                // Explorer moved under a panel (monitor unplugged, resolution change, …) don't.
+                let dragged = drop.is_some_and(|d| near(d, hit_point(ic.pos, m)));
                 match panel_at(panels, hit_point(ic.pos, m)) {
-                    Some(a) if a.accepts_icons && !a.collapsed => moved.push(ic),
-                    Some(_) => {
-                        // Dropped on a portal / collapsed title: put it back where it was.
+                    Some(a) if a.accepts_icons && !a.collapsed && (dragged || is_new) => moved.push(ic),
+                    Some(a) => {
+                        // On a portal / note / collapsed title, or moved there by the system:
+                        // put it back where it was, else find it a free spot.
                         if let Some(p) = prev.get(&key)
                             && panel_at(panels, hit_point(*p, m)).is_none()
                             && *p != ic.pos
                         {
                             out.bounce.push((ic.name.clone(), *p));
                             out.events.push(format!("bounced {} back", ic.name));
-                        } else if is_new {
+                        } else if is_new && !a.collapsed {
                             moved.push(ic); // new file landed on a portal: treat as new item
+                        } else {
+                            out.displaced.push(ic.name.clone());
                         }
                     }
                     None if is_new => moved.push(ic),
@@ -306,6 +315,29 @@ mod tests {
         assert_eq!(d.group_of_item("new-in-b").unwrap().id, ib);
         assert_eq!(out.bounce, vec![("loose".to_string(), Point::new(700, 700))]);
         assert!(d.group_of_item("loose").is_none());
+    }
+
+    #[test]
+    fn loose_icons_moved_by_the_system_are_not_absorbed() {
+        // A monitor was unplugged and Explorer dropped a loose icon onto group B (no mouse drag).
+        let (mut d, panels, _, ib, m) = setup();
+        let s = slots(panels[0].rect, 2, &m);
+        let known: HashSet<String> = ["a1", "a2", "x", "y"].iter().map(|s| s.to_string()).collect();
+        let prev = HashMap::from([("x".to_string(), Point::new(700, 700))]);
+        let icons = vec![
+            IconObs { name: "a1".into(), pos: s[0] },
+            IconObs { name: "a2".into(), pos: s[1] },
+            IconObs { name: "x".into(), pos: Point::new(1010, 60) }, // had an earlier free spot
+            IconObs { name: "y".into(), pos: Point::new(1110, 60) }, // no earlier spot known
+        ];
+        let out = sync(&mut d, &panels, &icons, Some(&known), &prev, None, &m);
+        assert!(d.group_of_item("x").is_none() && d.group_of_item("y").is_none());
+        assert_eq!(out.bounce, vec![("x".to_string(), Point::new(700, 700))]);
+        assert_eq!(out.displaced, vec!["y".to_string()]);
+        // The same icon dragged there by the user joins the group.
+        let out = sync(&mut d, &panels, &icons, Some(&known), &prev, Some(Point::new(1140, 90)), &m);
+        assert_eq!(d.group_of_item("y").unwrap().id, ib);
+        assert!(out.changed.contains(&ib));
     }
 
     #[test]

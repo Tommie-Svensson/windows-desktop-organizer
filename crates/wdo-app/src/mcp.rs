@@ -35,8 +35,9 @@ pub enum UiOp {
     GetLayout,
     Apply { ops: Vec<Op>, dry_run: bool },
     ListSetups,
-    SaveSetup { slot: usize, label: Option<String> },
+    SaveSetup { slot: Option<usize>, label: Option<String> },
     RestoreSetup { slot: usize },
+    DeleteSetup { slot: usize },
     Undo,
 }
 
@@ -92,16 +93,17 @@ pub struct ApplyArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SaveArgs {
-    /// Slot 1–5 (overwrites).
-    pub slot: usize,
-    /// Optional label, e.g. "Work" or "Gaming".
+    /// Setup number to overwrite (1–99). Omit to save as a new setup (lowest free number).
+    #[serde(default)]
+    pub slot: Option<usize>,
+    /// Optional name, e.g. "Work" or "Gaming" (kept when overwriting without one).
     #[serde(default)]
     pub label: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SlotArgs {
-    /// Slot 1–5.
+    /// Setup number (see list_setups).
     pub slot: usize,
 }
 
@@ -145,20 +147,27 @@ impl OrganizerMcp {
         self.bridge.call(UiOp::Undo).await
     }
 
-    #[tool(description = "List the five saved setup slots (full snapshots of all groups and icon positions).")]
+    #[tool(
+        description = "List the saved setups (number, name, date; full snapshots of all groups and icon positions)."
+    )]
     async fn list_setups(&self) -> Result<CallToolResult, ErrorData> {
         self.bridge.call(UiOp::ListSetups).await
     }
 
-    #[tool(description = "Save the complete current setup (groups, layouts, loose icon positions) to slot \
-        1-5, overwriting it. The user can recall it from the tray menu.")]
+    #[tool(description = "Save the complete current setup (groups, layouts, loose icon positions) as a new \
+        setup, or overwrite setup `slot`. The user can recall it from the tray menu.")]
     async fn save_setup(&self, Parameters(a): Parameters<SaveArgs>) -> Result<CallToolResult, ErrorData> {
         self.bridge.call(UiOp::SaveSetup { slot: a.slot, label: a.label }).await
     }
 
-    #[tool(description = "Restore a saved setup slot 1-5 (the current setup is backed up first).")]
+    #[tool(description = "Restore a saved setup by number (the current setup is backed up first).")]
     async fn restore_setup(&self, Parameters(a): Parameters<SlotArgs>) -> Result<CallToolResult, ErrorData> {
         self.bridge.call(UiOp::RestoreSetup { slot: a.slot }).await
+    }
+
+    #[tool(description = "Delete a saved setup by number. Ask the user first; this can't be undone.")]
+    async fn delete_setup(&self, Parameters(a): Parameters<SlotArgs>) -> Result<CallToolResult, ErrorData> {
+        self.bridge.call(UiOp::DeleteSetup { slot: a.slot }).await
     }
 }
 

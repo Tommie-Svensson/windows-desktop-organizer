@@ -61,6 +61,13 @@ enum Diag {
     },
     /// Desktop icons as Explorer shows them (name, parsing name, position, owning monitor).
     Icons,
+    /// Dry run: where would the groups go if these monitors were disconnected? Reads the saved
+    /// document, changes nothing. Monitors match by name or key substring (e.g. "PHL", "VDD").
+    Simulate {
+        /// Monitors to leave out.
+        #[arg(long, required = true)]
+        without: Vec<String>,
+    },
     /// Write test: move one icon by +40,+40 px, read back, then restore it.
     NudgeTest {
         /// Display name of the icon to nudge.
@@ -127,6 +134,7 @@ fn main() -> Result<()> {
         }
         Some(Cmd::Diag { what: Diag::Monitors { json } }) => diag_monitors(json),
         Some(Cmd::Diag { what: Diag::Icons }) => diag_icons(),
+        Some(Cmd::Diag { what: Diag::Simulate { without } }) => diag_simulate(&without),
         Some(Cmd::Diag { what: Diag::NudgeTest { name } }) => diag_nudge(&name),
         Some(Cmd::Diag { what: Diag::AutoArrange { state } }) => {
             let _com = ComApartment::sta()?;
@@ -197,6 +205,49 @@ fn diag_monitors(json: bool) -> Result<()> {
     }
     let id = topo.id();
     println!("\nFingerprint: {}  ({})", id.short_hash(), id);
+    Ok(())
+}
+
+fn diag_simulate(without: &[String]) -> Result<()> {
+    use wdo_core::engine;
+    let topo = wdo_platform::monitors::current_topology()?;
+    let hit = |m: &wdo_core::monitor::MonitorDescriptor| {
+        without.iter().any(|w| {
+            let w = w.to_lowercase();
+            m.friendly_name.to_lowercase().contains(&w) || m.key.0.to_lowercase().contains(&w)
+        })
+    };
+    let kept: Vec<_> = topo.monitors.iter().filter(|m| !hit(m)).cloned().collect();
+    anyhow::ensure!(kept.len() < topo.monitors.len(), "no monitor matched {without:?}");
+    anyhow::ensure!(!kept.is_empty(), "that would leave no monitor");
+    let mut kept = kept;
+    if !kept.iter().any(|m| m.primary) {
+        kept[0].primary = true;
+    }
+    let sim = wdo_core::Topology::new(kept);
+    let doc = wdo_core::store::Store::open(app::data_dir())?.load_document()?;
+    let m = app::metrics();
+    let name = |id| doc.group(id).map(|g| g.title.clone()).unwrap_or_default();
+    for (label, t) in [("now", &topo), ("simulated", &sim)] {
+        let r = engine::resolve(&doc, t, &m);
+        let mons: Vec<String> = t.monitors.iter().map(|m| m.friendly_name.clone()).collect();
+        println!("== {label}: {mons:?} source={:?} relocated={} ==", r.source, r.relocated());
+        let mut overlaps = 0;
+        for (i, g) in r.groups.iter().enumerate() {
+            let mon = t.monitor(&g.monitor).map(|m| m.friendly_name.as_str()).unwrap_or("?");
+            let tag = if g.parked {
+                " PARKED"
+            } else if g.relocated {
+                " relocated"
+            } else {
+                ""
+            };
+            println!("  {:<24} {:<12} {:>5},{:<5} {}x{}{tag}", name(g.id), mon, g.rect.x, g.rect.y, g.rect.w, g.rect.h);
+            overlaps +=
+                r.groups[i + 1..].iter().filter(|o| !g.collapsed && !o.collapsed && o.rect.intersects(&g.rect)).count();
+        }
+        println!("  overlapping pairs: {overlaps}");
+    }
     Ok(())
 }
 

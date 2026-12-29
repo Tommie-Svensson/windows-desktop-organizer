@@ -40,6 +40,7 @@ use wdo_core::Rect;
 use crate::host::DesktopWindows;
 use crate::portal::{self, PortalConfig, PortalView};
 use crate::render::{CompositionSurface, GraphicsDevice, Rgba};
+use crate::scroll::{Extent, Scroll};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 
 /// Posted to the main window while a title strip moves. `wParam` = title HWND.
@@ -365,11 +366,85 @@ fn portal_input(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
     }
 }
 
-/// Mouse input of a note body: double-click edits, right-click opens the group menu.
+/// Mouse input of a note body: double-click edits, right-click opens the group menu, the
+/// scrollbar (when the text overflows) can be dragged or clicked to page.
 fn note_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
     let sh = shared_for(hwnd)?;
     sh.style.borrow().note.as_ref()?;
+    let (w, _) = sh.size.get();
+    let pt = client_point(lp);
+    let th = sh.style.borrow().title_height;
+    let on_bar = |s: &Scroll, e: &Extent| {
+        s.thumb(e).is_some()
+            && pt.x >= w - portal::SB_RIGHT - portal::SB_HIT
+            && pt.x < w - portal::SB_RIGHT + 4
+            && pt.y > th
+    };
     match msg {
+        WM_MOUSEMOVE => {
+            let mut sc = sh.note_scroll.get();
+            if !sc.tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                sc.tracking = true;
+                sh.note_scroll.set(sc);
+            }
+            sh.with_note_scroll(|s, e| {
+                let hov = on_bar(s, e);
+                let changed = hov != s.hover;
+                s.hover = hov;
+                changed
+            });
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            sh.with_note_scroll(|s, _| {
+                s.tracking = false;
+                std::mem::take(&mut s.hover)
+            });
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            let mut grabbed = false;
+            let mut hit = false;
+            sh.with_note_scroll(|s, e| {
+                hit = on_bar(s, e);
+                if hit {
+                    grabbed = s.press(pt.y as f32, e);
+                }
+                hit
+            });
+            if grabbed {
+                // Track with a timer (mouse capture is unreliable for children of Progman).
+                unsafe {
+                    SetTimer(Some(hwnd), SCROLL_TIMER, 15, None);
+                }
+            }
+            hit.then_some(LRESULT(0))
+        }
+        WM_TIMER => {
+            if sh.note_scroll.get().grab.is_some() && primary_button_down() {
+                let mut c = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut c);
+                    let _ = ScreenToClient(hwnd, &mut c);
+                }
+                sh.with_note_scroll(|s, e| s.drag_to(c.y as f32, e));
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), SCROLL_TIMER);
+                }
+                sh.with_note_scroll(|s, _| s.grab.take().is_some());
+            }
+            Some(LRESULT(0))
+        }
         WM_LBUTTONDBLCLK => {
             post_main(WM_APP_NOTE_EDIT, sh.title);
             Some(LRESULT(0))
@@ -390,7 +465,7 @@ fn note_input(hwnd: HWND, msg: u32, lp: LPARAM) -> Option<LRESULT> {
 pub fn wheel_at(pt: POINT, delta: i32) -> bool {
     let target = REGISTRY.with(|r| {
         r.borrow().values().filter_map(Weak::upgrade).find(|sh| {
-            sh.portal.is_some() && {
+            (sh.portal.is_some() || sh.style.borrow().note.is_some()) && {
                 let mut rc = RECT::default();
                 unsafe {
                     let _ = GetWindowRect(sh.body, &mut rc);
@@ -403,6 +478,12 @@ pub fn wheel_at(pt: POINT, delta: i32) -> bool {
         })
     });
     let Some(sh) = target else { return false };
+    let note_step = sh.style.borrow().note.as_ref().map(|n| n.font_px * 1.35 * 3.0);
+    if let Some(step) = note_step {
+        // Three lines per notch.
+        sh.with_note_scroll(|s, e| s.wheel(delta, step, e));
+        return true;
+    }
     let (w, h) = sh.size.get();
     let changed = sh.portal.as_ref().is_some_and(|p| p.borrow_mut().wheel(delta, w, h));
     if changed {
@@ -613,7 +694,15 @@ struct Shared {
     portal: Option<RefCell<PortalView>>,
     /// Part of the multi-selection (title highlighted, moves together).
     selected: Cell<bool>,
+    /// Scroll state of a sticky note's text.
+    note_scroll: Cell<Scroll>,
 }
+
+/// Note text insets (client px): left/right margin, gap below the title strip and at the bottom.
+const NOTE_MARGIN: f32 = 14.0;
+const NOTE_TOP: f32 = 10.0;
+/// Extra right margin while the note shows a scrollbar.
+const NOTE_BAR: f32 = 12.0;
 
 impl Shared {
     fn redraw_body(&self) {
@@ -625,13 +714,68 @@ impl Shared {
                 Err(_) => Ok(()),
             },
             None => match &style.note {
-                Some(n) => s.body.draw_note(style.fill, style.radius, style.title_height as f32, &n.text, n.font_px),
+                Some(n) => match self.note_extent(&s.body, &style) {
+                    Some((e, right)) => {
+                        let mut sc = self.note_scroll.get();
+                        sc.clamp(&e);
+                        self.note_scroll.set(sc);
+                        let bar = sc.thumb(&e).map(|(t, l)| (t, l, sc.grab.is_some() || sc.hover));
+                        s.body.draw_note(
+                            style.fill,
+                            style.radius,
+                            style.title_height as f32,
+                            &n.text,
+                            n.font_px,
+                            sc.offset,
+                            right,
+                            bar,
+                        )
+                    }
+                    None => Ok(()),
+                },
                 None => s.body.draw_body(style.fill, style.radius, None),
             },
         };
         if let Err(e) = r {
             tracing::warn!(error = %e, "drawing panel body failed");
         }
+    }
+
+    /// Scroll extent of a note's text and the text's right edge (narrower when it overflows,
+    /// to make room for the scrollbar).
+    fn note_extent(&self, body: &CompositionSurface, style: &PanelStyle) -> Option<(Extent, f32)> {
+        let n = style.note.as_ref()?;
+        let (w, h) = self.size.get();
+        let (w, h, th) = (w as f32, h as f32, style.title_height as f32);
+        let view = h - th - 2.0 * NOTE_TOP;
+        let measure = |right: f32| body.measure_note(&n.text, n.font_px, right - NOTE_MARGIN).unwrap_or(0.0);
+        let mut right = w - NOTE_MARGIN;
+        let mut content = measure(right);
+        if content > view + 0.5 {
+            right -= NOTE_BAR;
+            content = measure(right);
+        }
+        let track_len = h - th - 8.0 - 14.0;
+        Some((Extent { content, view, track_top: th + 4.0, track_len }, right))
+    }
+
+    /// Run `f` on the note's scroll state with its current extent; redraws if `f` returns true.
+    fn with_note_scroll(&self, f: impl FnOnce(&mut Scroll, &Extent) -> bool) -> bool {
+        let e = {
+            let Ok(s) = self.surfaces.try_borrow() else { return false };
+            let style = self.style.borrow();
+            match self.note_extent(&s.body, &style) {
+                Some((e, _)) => e,
+                None => return false,
+            }
+        };
+        let mut sc = self.note_scroll.get();
+        let r = f(&mut sc, &e);
+        self.note_scroll.set(sc);
+        if r {
+            self.redraw_body();
+        }
+        r
     }
 
     fn redraw_all(&self) -> crate::Result<()> {
@@ -778,6 +922,7 @@ impl Panel {
             surfaces: RefCell::new(surfaces),
             portal,
             selected: Cell::new(false),
+            note_scroll: Cell::new(Scroll::default()),
         });
         REGISTRY.with(|r| r.borrow_mut().insert(body.0 as isize, Rc::downgrade(&shared)));
         if shared.portal.is_some() {

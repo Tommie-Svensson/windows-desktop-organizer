@@ -28,7 +28,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -411,10 +411,7 @@ impl CompositionSurface {
         Ok(())
     }
 
-    /// Sticky note: body background and wrapped text below the title strip (or a dim hint when
-    /// the note is empty).
-    pub fn draw_note(&self, fill: Rgba, radius: f32, top: f32, text: &str, font_px: f32) -> crate::Result<()> {
-        let (w, h) = (self.width as f32, self.height as f32);
+    fn note_format(&self, font_px: f32) -> crate::Result<IDWriteTextFormat> {
         unsafe {
             let fmt = self.dev.dw.CreateTextFormat(
                 w!("Segoe UI Variable Text"),
@@ -427,6 +424,43 @@ impl CompositionSurface {
             )?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            Ok(fmt)
+        }
+    }
+
+    /// Height of a note's wrapped text at `width` px.
+    pub fn measure_note(&self, text: &str, font_px: f32, width: f32) -> crate::Result<f32> {
+        if text.trim().is_empty() {
+            return Ok(0.0);
+        }
+        let fmt = self.note_format(font_px)?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self.dev.dw.CreateTextLayout(&wide, &fmt, width.max(1.0), f32::MAX)?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m)?;
+            Ok(m.height)
+        }
+    }
+
+    /// Sticky note: body background and wrapped text below the title strip (or a dim hint when
+    /// the note is empty), scrolled up by `scroll` px, text right edge at `text_right`, optional
+    /// scrollbar thumb `(top, height, active)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_note(
+        &self,
+        fill: Rgba,
+        radius: f32,
+        top: f32,
+        text: &str,
+        font_px: f32,
+        scroll: f32,
+        text_right: f32,
+        scrollbar: Option<(f32, f32, bool)>,
+    ) -> crate::Result<()> {
+        let (w, h) = (self.width as f32, self.height as f32);
+        unsafe {
+            let fmt = self.note_format(font_px)?;
             self.dc.BeginDraw();
             self.dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             let body = self.dc.CreateSolidColorBrush(&fill.d2d(), None)?;
@@ -443,10 +477,25 @@ impl CompositionSurface {
             let shadow =
                 self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.45 * alpha }, None)?;
             let wide: Vec<u16> = shown.encode_utf16().collect();
-            let r = D2D_RECT_F { left: 14.0, top: top + 10.0, right: w - 14.0, bottom: h - 10.0 };
+            // Text scrolls inside the body; clip a little below the title strip.
+            let clip = D2D_RECT_F { left: 0.0, top: top + 4.0, right: w, bottom: h - 6.0 };
+            self.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            let y0 = top + 10.0 - scroll;
+            let r = D2D_RECT_F { left: 14.0, top: y0, right: text_right, bottom: y0 + 1.0e6 };
             let sr = D2D_RECT_F { left: r.left + 1.0, top: r.top + 1.0, right: r.right + 1.0, bottom: r.bottom + 1.0 };
             self.dc.DrawText(&wide, &fmt, &sr, &shadow, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
             self.dc.DrawText(&wide, &fmt, &r, &ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.dc.PopAxisAlignedClip();
+            if let Some((t, th, active)) = scrollbar {
+                let a = if active { 0.85 } else { 0.5 };
+                let b = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None)?;
+                let r = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: w - 16.0, top: t, right: w - 10.0, bottom: t + th },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                self.dc.FillRoundedRectangle(&r, &b);
+            }
             self.dc.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
             self.dev.commit()?;

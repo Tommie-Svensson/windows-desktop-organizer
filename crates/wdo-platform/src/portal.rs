@@ -46,9 +46,9 @@ use crate::render::{CompositionSurface, PortalCell, Rgba};
 pub const WM_APP_PORTAL_CHANGED: u32 = WM_APP + 31;
 /// Scrollbar position: distance of the thumb's right edge from the body's right edge (clear of
 /// the panel's 7 px resize strip), thumb width and extra hit width to its left.
-const SB_RIGHT: i32 = 10;
+pub const SB_RIGHT: i32 = 10;
 pub const SB_WIDTH: i32 = 6;
-const SB_HIT: i32 = 12;
+pub const SB_HIT: i32 = 12;
 /// Keep the scrollbar clear of the corner resize grip.
 const SB_BOTTOM_GAP: i32 = 14;
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;

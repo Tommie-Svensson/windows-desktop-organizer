@@ -23,7 +23,7 @@ only — other computers cannot reach it. Change the port with `"mcp_port"` in
 | `get_layout` | Monitors (size, usable area), groups (monitor-relative rect, colour, icons), loose icons, saved setups |
 | `apply_changes` | Atomic batch of edits (`dry_run` to preview): `create_group`, `create_folder_portal`, `create_note` (title, text, colour, rect, font size), `set_note` (text, font size), `rename_group`, `delete_group`, `set_group_style`, `set_group_rect`, `set_folder_view` (folder, sort, hidden files, icon size 32–256, layout `icons`/`list`), `move_items`, `remove_items`, `order_group`, `set_default_group`, `auto_layout` |
 | `undo_last_change` | Revert the last AI change / setup restore |
-| `list_setups`, `save_setup`, `restore_setup` | The five saved setup slots (same as the tray menu) |
+| `list_setups`, `save_setup`, `restore_setup`, `delete_setup` | Saved setups, numbered 1–99 (same as the tray menu). `save_setup` without `slot` saves a new one (lowest free number); with `slot` it overwrites and keeps the name unless a new `label` is given |
 
 Safety: every batch is validated first (groups must fit the monitor's usable area, never overlap and keep the configured gap between groups; unknown
 icons/groups are rejected), a `pre-ai` backup is written before anything changes, and files are never moved or

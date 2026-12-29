@@ -2,7 +2,7 @@
 //! Explorer restarts and display changes.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -11,9 +11,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GA_ROOT, GetAncestor, GetCursorPos,
-    GetMessageW, KillTimer, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    GetMessageW, KillTimer, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SPI_SETWORKAREA, SetTimer, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -56,6 +58,11 @@ const TIMER_UPDATE_RESULT: usize = 8;
 const TIMER_DEFERRED: usize = 9;
 const TIMER_MCP: usize = 10;
 const TIMER_RESIZE: usize = 11;
+/// Follow-up passes after a monitor change (Explorer keeps moving icons for a few seconds).
+const TIMER_SETTLE: usize = 13;
+/// Debounce for display / work-area / DPI changes and resume from sleep (ms).
+const DISPLAY_DEBOUNCE_MS: u32 = 2500;
+const RESUME_DEBOUNCE_MS: u32 = 4000;
 /// Retry delay when a message arrives while the app is busy (COM calls into Explorer pump messages).
 const RETRY_MS: u32 = 150;
 const CMD_ABOUT: u32 = 1001;
@@ -71,6 +78,10 @@ const CMD_UNDO: u32 = 1010;
 const CMD_NEW_GROUP: u32 = 1011;
 const CMD_NEW_PORTAL: u32 = 1012;
 const CMD_NEW_NOTE: u32 = 1013;
+const CMD_NEW_SETUP: u32 = 1014;
+/// Delete / rename setup N = base + N.
+const CMD_DELETE_SETUP: u32 = 4000;
+const CMD_RENAME_SETUP: u32 = 4100;
 /// Edit group N (index into `doc.groups`) = CMD_EDIT_GROUP + N.
 const CMD_EDIT_GROUP: u32 = 1300;
 const CMD_THEME_BASE: u32 = 3000;
@@ -166,6 +177,9 @@ struct App {
     last_count: i32,
     /// A display change is being debounced: don't interpret icon moves meanwhile.
     display_pending: bool,
+    /// Follow-up passes left after a monitor change; loose icon positions aren't recorded
+    /// until they are done (Explorer may still be shuffling icons).
+    settle: u8,
     /// Active resize drag.
     resize: Option<ResizeDrag>,
     mcp: Option<McpServer>,
@@ -285,9 +299,29 @@ impl App {
         self.panels.clear(); // Drop destroys the windows
         self.selection.clear();
         self.live.clear();
+        let old = std::mem::take(&mut self.topo);
         self.topo = monitors::current_topology().context("reading monitor topology")?;
+        let first = old.monitors.is_empty();
+        let changed = !first && old.id() != self.topo.id();
+        if !first && old != self.topo {
+            log_monitor_change(&old, &self.topo);
+        }
         let resolved = engine::resolve(&self.doc, &self.topo, &metrics());
-        tracing::info!(topology = %self.topo.id().short_hash(), source = ?resolved.source, groups = resolved.groups.len(), "rebuild");
+        tracing::info!(
+            topology = %self.topo.id().short_hash(),
+            source = ?resolved.source,
+            groups = resolved.groups.len(),
+            relocated = resolved.relocated(),
+            parked = resolved.groups.iter().filter(|g| g.parked).count(),
+            "rebuild"
+        );
+        if resolved.needs_adopt() {
+            // This monitor setup gets its own complete layout: later edits only touch it, and
+            // the layouts of other setups (e.g. all monitors connected) stay as they were.
+            engine::adopt(&mut self.doc, &self.topo, &resolved);
+            self.store.save_document(&self.doc).context("saving the layout for this monitor setup")?;
+            tracing::info!(topology = %self.topo.id().short_hash(), "stored the layout for this monitor setup");
+        }
         let host = find_desktop_windows(true).context("desktop host (Progman/DefView) not found")?;
         if !host.layered_shell_view {
             tracing::warn!("pre-24H2 desktop layout detected; panels may not render behind icons");
@@ -311,16 +345,94 @@ impl App {
         self.view = None;
         self.display_pending = false;
         self.apply_snap();
+        // A mouse release from before the change is no user drag onto the new layout.
+        PENDING_DROP.with(Cell::take);
+        if changed {
+            // Old positions belong to the old monitors.
+            self.last_pos.clear();
+            self.settle = 2;
+        }
         let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
         if let Err(e) = self.arrange_icons(&ids) {
             tracing::error!(error = %e, "arranging icons failed");
+        }
+        if changed && let Err(e) = self.apply_loose_icons() {
+            tracing::warn!(error = %e, "restoring loose icon positions failed");
         }
         // Establish the baseline for change detection (nothing counts as "new" yet).
         self.known = None;
         if let Err(e) = self.sync_icons() {
             tracing::warn!(error = %e, "initial icon sync failed");
         }
+        if changed {
+            unsafe { SetTimer(Some(self.main), TIMER_SETTLE, 3000, None) };
+        }
         Ok(())
+    }
+
+    /// Debounced display / work-area / DPI change or resume: rebuild when the monitors changed,
+    /// otherwise just put icons back in place (no flicker).
+    fn refresh_displays(&mut self) -> Result<()> {
+        let now = monitors::current_topology().context("reading monitor topology")?;
+        if now == self.topo && !self.panels.is_empty() {
+            tracing::info!("monitor setup unchanged; re-checking icons");
+            self.display_pending = false;
+            let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
+            self.arrange_icons(&ids)?;
+            return self.sync_icons();
+        }
+        self.rebuild()
+    }
+
+    /// Follow-up pass after a monitor change: Explorer may still have moved icons around.
+    fn settle_pass(&mut self) -> Result<()> {
+        if self.display_pending {
+            return Ok(()); // another change is being debounced; its rebuild starts over
+        }
+        self.settle = self.settle.saturating_sub(1);
+        let ids: Vec<GroupId> = self.panels.values().map(|(id, _, _)| *id).collect();
+        self.arrange_icons(&ids)?;
+        self.apply_loose_icons()?;
+        self.sync_icons()?;
+        tracing::info!(passes_left = self.settle, "re-checked icon positions after the monitor change");
+        if self.settle > 0 {
+            unsafe { SetTimer(Some(self.main), TIMER_SETTLE, 5000, None) };
+        }
+        Ok(())
+    }
+
+    /// Loose (ungrouped) icon positions, monitor-relative, for the current topology.
+    fn loose_map(&self, icons: &[wdo_platform::desktop::DesktopIcon]) -> BTreeMap<String, IconPlacement> {
+        icons
+            .iter()
+            .filter(|i| self.doc.group_of_item(&i.parsing_name).is_none())
+            .filter_map(|i| {
+                let m = engine::best_monitor(&self.topo, Rect::new(i.pos.x, i.pos.y, 1, 1))?;
+                Some((
+                    i.parsing_name.clone(),
+                    IconPlacement {
+                        monitor: m.key.clone(),
+                        pos: Point::new(i.pos.x - m.bounds.x, i.pos.y - m.bounds.y),
+                        monitor_size: m.bounds.size(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Remember where loose icons are for this monitor setup (restored when it comes back).
+    fn record_loose_icons(&mut self, icons: &[wdo_platform::desktop::DesktopIcon]) {
+        if self.settle > 0 {
+            return;
+        }
+        let map = self.loose_map(icons);
+        let Some(layout) = self.doc.topologies.get_mut(&self.topo.id()) else { return };
+        if layout.loose_icons != map {
+            layout.loose_icons = map;
+            if let Err(e) = self.store.save_document(&self.doc) {
+                tracing::warn!(error = %e, "saving loose icon positions failed");
+            }
+        }
     }
 
     /// Snapping of dragged groups (settings + current monitors) for the panel windows.
@@ -407,6 +519,17 @@ impl App {
     }
 
     fn sync_icons_inner(&mut self) -> Result<()> {
+        // Monitors can change before WM_DISPLAYCHANGE reaches us while Explorer is already
+        // moving icons; never read those moves as user edits.
+        if let Ok(now) = monitors::current_topology()
+            && now != self.topo
+            && !self.topo.monitors.is_empty()
+        {
+            tracing::info!("monitor setup changed; waiting for it to settle before syncing");
+            self.display_pending = true;
+            unsafe { SetTimer(Some(self.main), TIMER_DISPLAY, DISPLAY_DEBOUNCE_MS, None) };
+            return Ok(());
+        }
         let drop = PENDING_DROP.with(Cell::take);
         let icons = self.view()?.icons()?;
         let obs: Vec<IconObs> = icons.iter().map(|i| IconObs { name: i.parsing_name.clone(), pos: i.pos }).collect();
@@ -423,6 +546,9 @@ impl App {
                 .collect();
             self.view()?.set_positions(&moves)?;
         }
+        if !outcome.displaced.is_empty() {
+            self.move_out_from_under_groups(&icons, &outcome.displaced)?;
+        }
         if outcome.membership_changed() {
             self.save("change")?;
         }
@@ -434,10 +560,34 @@ impl App {
         let icons = self.view()?.icons()?;
         let spacing = self.view()?.spacing().ok();
         self.update_zones(&icons, spacing);
+        self.record_loose_icons(&icons);
         self.icon_cache = icons.clone();
         self.last_count = icons.len() as i32;
         self.known = Some(icons.iter().map(|i| i.parsing_name.to_lowercase()).collect());
         self.last_pos = icons.iter().map(|i| (i.parsing_name.to_lowercase(), i.pos)).collect();
+        Ok(())
+    }
+
+    /// Loose icons that Explorer put under a group: move them to free desktop cells.
+    fn move_out_from_under_groups(
+        &mut self,
+        icons: &[wdo_platform::desktop::DesktopIcon],
+        names: &[String],
+    ) -> Result<()> {
+        let blocked: Vec<Rect> = self.panels.values().map(|(_, p, _)| p.rect()).collect();
+        let mut mons: Vec<_> = self.topo.monitors.iter().collect();
+        mons.sort_by_key(|m| !m.primary);
+        let areas: Vec<Rect> = mons.iter().map(|m| m.work_area).collect();
+        let is_displaced = |n: &str| names.iter().any(|d| d.eq_ignore_ascii_case(n));
+        let occupied: Vec<Point> = icons.iter().filter(|i| !is_displaced(&i.parsing_name)).map(|i| i.pos).collect();
+        let spots = engine::free_icon_spots(&areas, &blocked, &occupied, names.len(), &metrics());
+        let moves: Vec<_> = names
+            .iter()
+            .filter_map(|n| icons.iter().find(|i| i.parsing_name.eq_ignore_ascii_case(n)))
+            .zip(spots)
+            .collect();
+        tracing::info!(count = moves.len(), of = names.len(), "moved loose icons out from under groups");
+        self.view()?.set_positions(&moves)?;
         Ok(())
     }
 
@@ -771,21 +921,9 @@ impl App {
     fn snapshot_with_loose_icons(&mut self) -> Result<Document> {
         let mut doc = self.doc.clone();
         let icons = self.view()?.icons()?;
+        let map = self.loose_map(&icons);
         let topo = self.topo.clone();
-        let layout = engine::layout_entry(&mut doc, &topo);
-        layout.loose_icons.clear();
-        for i in icons.iter().filter(|i| self.doc.group_of_item(&i.parsing_name).is_none()) {
-            if let Some(m) = engine::best_monitor(&topo, Rect::new(i.pos.x, i.pos.y, 1, 1)) {
-                layout.loose_icons.insert(
-                    i.parsing_name.clone(),
-                    IconPlacement {
-                        monitor: m.key.clone(),
-                        pos: Point::new(i.pos.x - m.bounds.x, i.pos.y - m.bounds.y),
-                        monitor_size: m.bounds.size(),
-                    },
-                );
-            }
-        }
+        engine::layout_entry(&mut doc, &topo).loose_icons = map;
         Ok(doc)
     }
 
@@ -964,11 +1102,8 @@ impl App {
             .collect();
         let m = metrics();
         let min = engine::min_panel_size(&m);
-        let setups: Vec<_> = setups::list(&self.store)
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| json!({"slot": i + 1, "saved": s.map(|s| s.summary())}))
-            .collect();
+        let setups: Vec<_> =
+            setups::list(&self.store).into_iter().map(|(n, s)| json!({"slot": n, "saved": s.summary()})).collect();
         Ok(json!({
             "coordinates": "group rects are physical pixels relative to the monitor's top-left corner",
             "metrics": {"icon_cell": {"w": m.icon_cell.w, "h": m.icon_cell.h}, "title_height": m.title_height,
@@ -1009,13 +1144,21 @@ impl App {
             UiOp::ListSetups => Ok(json!(
                 setups::list(&self.store)
                     .into_iter()
-                    .enumerate()
-                    .map(|(i, s)| json!({"slot": i + 1, "saved": s}))
+                    .map(|(n, s)| json!({"slot": n, "summary": s.summary(), "saved": s}))
                     .collect::<Vec<_>>()
             )),
             UiOp::SaveSetup { slot, label } => {
+                let slot = match slot {
+                    Some(s) => s,
+                    None => setups::next_free(&self.store).context("all setup numbers are in use")?,
+                };
                 let m = self.save_setup(slot, label)?;
                 Ok(json!({"saved": slot, "summary": m.summary()}))
+            }
+            UiOp::DeleteSetup { slot } => {
+                setups::delete(&self.store, slot)?;
+                tracing::info!(slot, "setup deleted");
+                Ok(json!({"deleted": slot}))
             }
             UiOp::RestoreSetup { slot } => {
                 self.restore_setup(slot)?;
@@ -1076,43 +1219,31 @@ impl App {
         });
         items.push(MenuItem::Separator);
         let slots = setups::list(&self.store);
-        let save_labels: Vec<String> = slots
-            .iter()
-            .enumerate()
-            .map(|(i, m)| match m {
-                Some(m) => format!("Slot {} — replace ({})", i + 1, m.summary()),
-                None => format!("Slot {} — empty", i + 1),
-            })
-            .collect();
-        let restore_labels: Vec<String> = slots
-            .iter()
-            .enumerate()
-            .map(|(i, m)| match m {
-                Some(m) => format!("Slot {} — {}", i + 1, m.summary()),
-                None => format!("Slot {} — empty", i + 1),
-            })
-            .collect();
-        items.push(MenuItem::Submenu {
-            label: "Save current setup",
-            items: save_labels
-                .iter()
-                .enumerate()
-                .map(|(i, l)| MenuItem::item(CMD_SAVE_SETUP + i as u32 + 1, l))
-                .collect(),
-        });
-        items.push(MenuItem::Submenu {
-            label: "Restore setup",
-            items: restore_labels
-                .iter()
-                .enumerate()
-                .map(|(i, l)| MenuItem::Item {
-                    id: CMD_RESTORE_SETUP + i as u32 + 1,
-                    label: l,
-                    enabled: slots[i].is_some(),
-                    checked: false,
-                })
-                .collect(),
-        });
+        let labels: Vec<(usize, String)> = slots.iter().map(|(n, m)| (*n, format!("{n} · {}", m.summary()))).collect();
+        let setup_items = |base: u32| -> Vec<MenuItem<'_>> {
+            if labels.is_empty() {
+                vec![MenuItem::disabled("No saved setups yet")]
+            } else {
+                labels.iter().map(|(n, l)| MenuItem::item(base + *n as u32, l)).collect()
+            }
+        };
+        let mut save_items = vec![MenuItem::item(CMD_NEW_SETUP, "As new setup…")];
+        if !labels.is_empty() {
+            save_items.push(MenuItem::Separator);
+            save_items.push(MenuItem::disabled("Replace:"));
+            save_items.extend(setup_items(CMD_SAVE_SETUP));
+        }
+        items.push(MenuItem::Submenu { label: "Save current setup", items: save_items });
+        items.push(MenuItem::Submenu { label: "Restore setup", items: setup_items(CMD_RESTORE_SETUP) });
+        if !labels.is_empty() {
+            items.push(MenuItem::Submenu {
+                label: "Manage setups",
+                items: vec![
+                    MenuItem::Submenu { label: "Rename", items: setup_items(CMD_RENAME_SETUP) },
+                    MenuItem::Submenu { label: "Delete", items: setup_items(CMD_DELETE_SETUP) },
+                ],
+            });
+        }
         let undo_label = self.undo.last().map(|(w, _)| format!("Undo {w}"));
         items.push(match &undo_label {
             Some(l) => MenuItem::item(CMD_UNDO, l),
@@ -1164,6 +1295,7 @@ impl App {
         items.push(MenuItem::item(CMD_ABOUT, "About…"));
         items.push(MenuItem::item(CMD_QUIT, "Quit"));
         let cmd = tray::show_menu(self.main, Some(anchor), &items);
+        let slot_summary = |n: usize| slots.iter().find(|(s, _)| *s == n).map(|(_, m)| m.summary()).unwrap_or_default();
         let result: Result<()> = match cmd {
             CMD_ABOUT => {
                 show_about(self.main);
@@ -1235,30 +1367,71 @@ impl App {
                 let _ = std::process::Command::new("explorer.exe").arg(data_dir()).spawn();
                 Ok(())
             }
-            c if c > CMD_SAVE_SETUP && c <= CMD_SAVE_SETUP + setups::SLOTS as u32 => {
+            CMD_NEW_SETUP => match setups::next_free(&self.store) {
+                None => {
+                    if let Some(t) = &self.tray {
+                        t.notify("No free setup number", "Delete a setup you no longer need first.");
+                    }
+                    Ok(())
+                }
+                Some(slot) => match wdo_platform::dialogs::prompt_text(
+                    "Save setup",
+                    &format!("Name for setup {slot} (optional), e.g. \"Work\" or \"Laptop only\":"),
+                    "",
+                ) {
+                    Some(name) => self.save_setup(slot, Some(name)).map(|m| {
+                        if let Some(t) = &self.tray {
+                            t.notify(&format!("Saved as setup {slot}"), &m.summary());
+                        }
+                    }),
+                    None => Ok(()),
+                },
+            },
+            c if c > CMD_SAVE_SETUP && c <= CMD_SAVE_SETUP + setups::MAX_SLOTS as u32 => {
                 let slot = (c - CMD_SAVE_SETUP) as usize;
-                let occupied = slots[slot - 1].is_some();
-                if !occupied || self.confirm("Replace saved setup", &format!("Replace the setup saved in slot {slot}?"))
+                let summary = slot_summary(slot);
+                if self
+                    .confirm("Replace saved setup", &format!("Replace setup {slot} ({summary}) with the current one?"))
                 {
                     self.save_setup(slot, None).map(|m| {
                         if let Some(t) = &self.tray {
-                            t.notify(&format!("Setup saved to slot {slot}"), &m.summary());
+                            t.notify(&format!("Setup {slot} replaced"), &m.summary());
                         }
                     })
                 } else {
                     Ok(())
                 }
             }
-            c if c > CMD_RESTORE_SETUP && c <= CMD_RESTORE_SETUP + setups::SLOTS as u32 => {
+            c if c > CMD_RESTORE_SETUP && c <= CMD_RESTORE_SETUP + setups::MAX_SLOTS as u32 => {
                 let slot = (c - CMD_RESTORE_SETUP) as usize;
-                let summary = slots[slot - 1].as_ref().map(|m| m.summary()).unwrap_or_default();
+                let summary = slot_summary(slot);
                 if self.confirm(
                     "Restore saved setup",
                     &format!(
-                        "Restore slot {slot} ({summary})?\n\nAll groups and icon positions are replaced. The current setup is backed up first."
+                        "Restore setup {slot} ({summary})?\n\nAll groups and icon positions are replaced. The current setup is backed up first."
                     ),
                 ) {
                     self.restore_setup(slot)
+                } else {
+                    Ok(())
+                }
+            }
+            c if c > CMD_RENAME_SETUP && c <= CMD_RENAME_SETUP + setups::MAX_SLOTS as u32 => {
+                let slot = (c - CMD_RENAME_SETUP) as usize;
+                let old = slots.iter().find(|(n, _)| *n == slot).and_then(|(_, m)| m.label.clone()).unwrap_or_default();
+                match wdo_platform::dialogs::prompt_text("Rename setup", &format!("Name for setup {slot}:"), &old) {
+                    Some(name) => setups::rename(&self.store, slot, Some(name)).map(|_| ()),
+                    None => Ok(()),
+                }
+            }
+            c if c > CMD_DELETE_SETUP && c <= CMD_DELETE_SETUP + setups::MAX_SLOTS as u32 => {
+                let slot = (c - CMD_DELETE_SETUP) as usize;
+                let summary = slot_summary(slot);
+                if self.confirm(
+                    "Delete saved setup",
+                    &format!("Delete setup {slot} ({summary})?\n\nThis can't be undone."),
+                ) {
+                    setups::delete(&self.store, slot).map(|_| tracing::info!(slot, "setup deleted"))
                 } else {
                     Ok(())
                 }
@@ -1553,12 +1726,29 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DISPLAYCHANGE => {
             tracing::info!("display change; debouncing");
-            // If busy, the flag is set by the rebuild path anyway; the debounce timer still runs.
-            let _ = with_app(|app| {
-                app.display_pending = true;
-                Ok(())
-            });
-            unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, 2500, None) };
+            display_changed(hwnd, DISPLAY_DEBOUNCE_MS);
+            return LRESULT(0);
+        }
+        // Taskbar moved / resized (work area), display scale changed.
+        WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => {
+            tracing::info!("work area changed; debouncing");
+            display_changed(hwnd, DISPLAY_DEBOUNCE_MS);
+        }
+        WM_DPICHANGED => {
+            tracing::info!("display scale changed; debouncing");
+            display_changed(hwnd, DISPLAY_DEBOUNCE_MS);
+            return LRESULT(0);
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize || wp.0 == PBT_APMRESUMESUSPEND as usize => {
+            tracing::info!("resumed from sleep; re-checking monitors shortly");
+            display_changed(hwnd, RESUME_DEBOUNCE_MS);
+            return LRESULT(1);
+        }
+        WM_TIMER if wp.0 == TIMER_SETTLE => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), wp.0);
+            }
+            with_app_or_retry(hwnd, TIMER_SETTLE, |app| app.settle_pass());
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_TRAY_PROMOTE => {
@@ -1579,13 +1769,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe {
                 let _ = KillTimer(Some(hwnd), wp.0);
             }
+            let explorer = wp.0 == TIMER_EXPLORER;
             with_app_or_retry(hwnd, wp.0, |app| {
                 if TRAY_READD.with(Cell::take)
                     && let Some(t) = &app.tray
                 {
                     t.readd();
                 }
-                app.rebuild()
+                // Explorer restarted: the old panels died with Progman, always rebuild.
+                if explorer { app.rebuild() } else { app.refresh_displays() }
             });
             return LRESULT(0);
         }
@@ -1619,6 +1811,29 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// Start (or restart) the debounce for a display-related change. Syncing stays paused until
+/// the debounced refresh ran.
+fn display_changed(hwnd: HWND, ms: u32) {
+    // If busy, the flag is set by the rebuild path anyway; the debounce timer still runs.
+    let _ = with_app(|app| {
+        app.display_pending = true;
+        Ok(())
+    });
+    unsafe { SetTimer(Some(hwnd), TIMER_DISPLAY, ms, None) };
+}
+
+/// Log which monitors came and went (e.g. the Sunshine virtual display).
+fn log_monitor_change(old: &Topology, new: &Topology) {
+    let label = |m: &wdo_core::monitor::MonitorDescriptor| {
+        let name = if m.friendly_name.is_empty() { m.gdi_name.clone() } else { m.friendly_name.clone() };
+        format!("{name} {}x{}", m.bounds.w, m.bounds.h)
+    };
+    let added: Vec<String> = new.monitors.iter().filter(|m| old.monitor(&m.key).is_none()).map(label).collect();
+    let removed: Vec<String> = old.monitors.iter().filter(|m| new.monitor(&m.key).is_none()).map(label).collect();
+    let all: Vec<String> = new.monitors.iter().map(label).collect();
+    tracing::info!(?added, ?removed, now = ?all, "monitor setup changed");
 }
 
 fn show_about(owner: HWND) {
@@ -1746,6 +1961,7 @@ pub fn run() -> Result<()> {
         last_pos: HashMap::new(),
         last_count: -1,
         display_pending: false,
+        settle: 0,
         resize: None,
         mcp: None,
         mcp_rx: None,

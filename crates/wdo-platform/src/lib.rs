@@ -19,6 +19,7 @@ pub mod panel;
 pub mod portal;
 pub mod reg;
 pub mod render;
+pub mod scroll;
 pub mod theme;
 pub mod tray;
 

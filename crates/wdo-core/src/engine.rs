@@ -15,8 +15,7 @@ pub enum ResolveSource {
     Exact,
     /// Same monitors (EDID ids) on different connectors; keys were remapped.
     Remapped,
-    /// Never-seen topology: built per group from the most recent layout that used a monitor
-    /// that is connected now; groups whose monitor is absent are collapsed on the primary.
+    /// Never-seen topology: every group placed by the fallback chain (see [`resolve`]).
     Derived,
 }
 
@@ -27,8 +26,10 @@ pub struct ResolvedGroup {
     /// Rectangle in virtual-screen physical pixels.
     pub rect: Rect,
     pub collapsed: bool,
-    /// True when the group's own monitor is missing and it was parked on the primary monitor.
+    /// True when there was no room for the group and it was parked on the primary monitor.
     pub parked: bool,
+    /// Not in this topology's own layout: placed by the fallback chain (see [`resolve`]).
+    pub relocated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +74,13 @@ fn to_virtual(p: &GroupPlacement, mon_bounds: Rect) -> Rect {
 }
 
 /// Resolve every group of `doc` to an on-screen rectangle for `topo`.
+///
+/// Groups in the topology's own layout (exact, or the same monitors on other ports) are used
+/// as saved. Every other group, e.g. one that lived on a monitor that is gone now or was
+/// created while another monitor setup was active, is placed by a fallback chain:
+/// its most recent placement on a monitor that is connected now, else the nearest free spot
+/// on the primary monitor (then the others) at its usual size, else it is parked (collapsed
+/// at the right edge of the primary monitor). Fallback placements never overlap other groups.
 pub fn resolve(doc: &Document, topo: &Topology, m: &Metrics) -> Resolved {
     let id = topo.id();
     let mut source = ResolveSource::Derived;
@@ -92,42 +100,98 @@ pub fn resolve(doc: &Document, topo: &Topology, m: &Metrics) -> Resolved {
                 chosen.insert(*gid, (k, p.clone()));
             }
         }
-    } else {
-        // Most recently used layouts first.
-        let mut layouts: Vec<&TopologyLayout> = doc.topologies.values().collect();
-        layouts.sort_by_key(|l| std::cmp::Reverse(l.last_used));
-        for g in &doc.groups {
-            if let Some((k, p)) = layouts.iter().find_map(|l| {
-                l.placements.get(&g.id).and_then(|p| topo.monitor(&p.monitor).map(|_| (p.monitor.clone(), p.clone())))
-            }) {
-                chosen.insert(g.id, (k, p));
-            }
-        }
     }
 
     let mut out = Vec::with_capacity(doc.groups.len());
-    let primary = topo.primary();
-    let mut park_y = primary.map(|p| p.work_area.y + m.padding).unwrap_or(0);
+    let mut taken: Vec<Rect> = Vec::new();
     for g in &doc.groups {
         if let Some((key, p)) = chosen.get(&g.id) {
             let mon = topo.monitor(key).expect("chosen only from connected monitors");
+            let rect = to_virtual(p, mon.bounds);
+            taken.push(if p.collapsed { Rect::new(rect.x, rect.y, rect.w, m.title_height) } else { rect });
             out.push(ResolvedGroup {
                 id: g.id,
                 monitor: key.clone(),
-                rect: to_virtual(p, mon.bounds),
+                rect,
                 collapsed: p.collapsed,
                 parked: false,
+                relocated: false,
             });
-        } else if let Some(pm) = primary {
-            // Park collapsed at the right edge of the primary work area, stacked downwards.
-            let wa = pm.work_area;
-            let rect = Rect::new(wa.right() - m.parked_width - m.padding, park_y, m.parked_width, m.title_height)
-                .clamp_into(&wa);
-            park_y += m.title_height + m.padding;
-            out.push(ResolvedGroup { id: g.id, monitor: pm.key.clone(), rect, collapsed: true, parked: true });
         }
     }
+
+    // Most recently used layouts first.
+    let mut layouts: Vec<&TopologyLayout> = doc.topologies.iter().filter(|(k, _)| **k != id).map(|(_, l)| l).collect();
+    layouts.sort_by_key(|l| std::cmp::Reverse(l.last_used));
+    let primary = topo.primary();
+    let mut monitors: Vec<&crate::monitor::MonitorDescriptor> = topo.monitors.iter().collect();
+    monitors.sort_by_key(|mon| !mon.primary);
+    let mut park_y = primary.map(|p| p.work_area.y + m.padding).unwrap_or(0);
+    let gap = m.spacing;
+    for g in doc.groups.iter().filter(|g| !chosen.contains_key(&g.id)) {
+        let history: Vec<&GroupPlacement> = layouts.iter().filter_map(|l| l.placements.get(&g.id)).collect();
+        // 1. Its latest spot on a monitor that is connected now (keys or same EDID elsewhere).
+        let on_connected = history.iter().find_map(|p| {
+            let key = remap_key(&p.monitor, topo)?;
+            let mon = topo.monitor(&key)?;
+            let r = to_virtual(p, mon.bounds).clamp_into(&mon.work_area);
+            let r =
+                if spaced_ok(r, mon.work_area, &taken, gap) { r } else { nearest_free(r, mon.work_area, &taken, gap)? };
+            Some((key, r, p.collapsed))
+        });
+        // 2. A free spot at its usual size, near the same relative position, primary first.
+        let anywhere = || {
+            let p = history.iter().find(|p| !p.collapsed).or(history.first())?;
+            monitors.iter().find_map(|mon| {
+                let wa = mon.work_area;
+                let size = Size::new(p.rect.w.min(wa.w), p.rect.h.min(wa.h));
+                let x = wa.x + p.rect.x * wa.w / p.monitor_size.w.max(1);
+                let y = wa.y + p.rect.y * wa.h / p.monitor_size.h.max(1);
+                let r = Rect::new(x, y, size.w, size.h).clamp_into(&wa);
+                let r = if spaced_ok(r, wa, &taken, gap) { r } else { nearest_free(r, wa, &taken, gap)? };
+                Some((mon.key.clone(), r, false))
+            })
+        };
+        match on_connected.or_else(anywhere) {
+            Some((key, rect, collapsed)) => {
+                taken.push(if collapsed { Rect::new(rect.x, rect.y, rect.w, m.title_height) } else { rect });
+                out.push(ResolvedGroup { id: g.id, monitor: key, rect, collapsed, parked: false, relocated: true });
+            }
+            None => {
+                let Some(pm) = primary else { continue };
+                // Park collapsed at the right edge of the primary work area, stacked downwards.
+                let wa = pm.work_area;
+                let rect = Rect::new(wa.right() - m.parked_width - m.padding, park_y, m.parked_width, m.title_height)
+                    .clamp_into(&wa);
+                park_y += m.title_height + m.padding;
+                out.push(ResolvedGroup {
+                    id: g.id,
+                    monitor: pm.key.clone(),
+                    rect,
+                    collapsed: true,
+                    parked: true,
+                    relocated: true,
+                });
+            }
+        }
+    }
+    // Keep the document's group order.
+    let order: BTreeMap<GroupId, usize> = doc.groups.iter().enumerate().map(|(i, g)| (g.id, i)).collect();
+    out.sort_by_key(|g| order.get(&g.id).copied().unwrap_or(usize::MAX));
     Resolved { topology: id, source, groups: out }
+}
+
+impl Resolved {
+    /// Groups that were not in this topology's own layout (placed by the fallback chain).
+    pub fn relocated(&self) -> usize {
+        self.groups.iter().filter(|g| g.relocated).count()
+    }
+
+    /// Should the result be stored as this topology's own layout? True for a new topology
+    /// or when groups had to be placed; storing it means later edits only touch this setup.
+    pub fn needs_adopt(&self) -> bool {
+        self.source != ResolveSource::Exact || self.relocated() > 0
+    }
 }
 
 fn find_remappable<'a>(doc: &'a Document, topo: &Topology) -> Option<&'a TopologyLayout> {
@@ -210,6 +274,38 @@ pub fn best_monitor(topo: &Topology, r: Rect) -> Option<&crate::monitor::Monitor
         x * y
     };
     topo.monitors.iter().max_by_key(|m| area(&m.bounds)).filter(|m| area(&m.bounds) > 0).or_else(|| topo.primary())
+}
+
+/// Free desktop spots for `count` loose icons that ended up under a panel: grid cells (column by
+/// column, like Explorer's own order) in `work_areas` (first = preferred) that touch no panel
+/// in `blocked` and no icon at `occupied`. Returns icon positions (fewer if the desktop is full).
+pub fn free_icon_spots(
+    work_areas: &[Rect],
+    blocked: &[Rect],
+    occupied: &[Point],
+    count: usize,
+    m: &Metrics,
+) -> Vec<Point> {
+    let (cw, ch) = (m.icon_cell.w, m.icon_cell.h);
+    let dx = (cw - m.icon_px).max(0) / 2;
+    let mut taken: Vec<Rect> = occupied.iter().map(|p| Rect::new(p.x - dx, p.y, cw, ch)).collect();
+    let mut out = Vec::new();
+    for wa in work_areas {
+        let mut x = wa.x + 2;
+        while x + cw <= wa.right() && out.len() < count {
+            let mut y = wa.y + 2;
+            while y + ch <= wa.bottom() && out.len() < count {
+                let cell = Rect::new(x, y, cw, ch);
+                if !blocked.iter().any(|b| b.intersects(&cell)) && !taken.iter().any(|t| t.intersects(&cell)) {
+                    out.push(Point::new(x + dx, y));
+                    taken.push(cell);
+                }
+                y += ch;
+            }
+            x += cw;
+        }
+    }
+    out
 }
 
 /// Top-left positions (virtual px) for `count` icons inside a group rectangle, row-major.
@@ -552,8 +648,14 @@ mod tests {
         assert_eq!(r.source, ResolveSource::Derived);
         let ra = r.groups.iter().find(|g| g.id == ga).unwrap();
         let rb = r.groups.iter().find(|g| g.id == gb).unwrap();
+        // Still connected monitor: same spot.
         assert_eq!(ra.rect, Rect::new(320, 469, 1501, 267));
-        assert!(rb.parked && rb.collapsed);
+        // The laptop's group moves to a free spot (full size, not overlapping) instead of parking.
+        assert!(rb.relocated && !rb.parked && !rb.collapsed);
+        assert_eq!((rb.rect.w, rb.rect.h), (400, 300));
+        assert!(!rb.rect.intersects(&grown(&ra.rect, DEFAULT_SPACING - 1)));
+        assert!(small.monitors.iter().any(|m| m.work_area.contains_rect(&rb.rect)));
+        assert!(r.needs_adopt());
         // user tweaks the small topology
         adopt(&mut d, &small, &r);
         capture_group(&mut d, &small, gb, Rect::new(5200, 50, 400, 300), false);
@@ -562,6 +664,75 @@ mod tests {
         let r2 = resolve(&d, &topo, &Metrics::default());
         assert_eq!(r2.source, ResolveSource::Exact);
         assert_eq!(r2.groups.iter().find(|g| g.id == gb).unwrap().rect, Rect::new(7100, 100, 400, 300));
+    }
+
+    #[test]
+    fn groups_missing_from_an_exact_layout_are_placed_not_parked() {
+        // A layout for the small setup only knows group A (the user moved it there); group B
+        // was created on the full setup later. B must come back on screen, not be parked.
+        let full = full();
+        let small = Topology::new(vec![mon(SAM, 0, 5120, 1440, true)]);
+        let mut d = Document::default();
+        let (a, b) = (Group::new_icons("A"), Group::new_icons("B"));
+        let (ga, gb) = (a.id, b.id);
+        d.groups.extend([a, b]);
+        capture_group(&mut d, &small, ga, Rect::new(100, 100, 400, 300), false);
+        capture_group(&mut d, &full, gb, Rect::new(110, 120, 380, 250), false); // overlaps A's spot
+        let r = resolve(&d, &small, &Metrics::default());
+        assert_eq!(r.source, ResolveSource::Exact);
+        let ra = r.groups.iter().find(|g| g.id == ga).unwrap();
+        let rb = r.groups.iter().find(|g| g.id == gb).unwrap();
+        assert_eq!(ra.rect, Rect::new(100, 100, 400, 300));
+        assert!(rb.relocated && !rb.parked);
+        assert!(!rb.rect.intersects(&ra.rect));
+        assert!(r.needs_adopt());
+        // Order follows the document.
+        assert_eq!(r.groups.iter().map(|g| g.id).collect::<Vec<_>>(), vec![ga, gb]);
+        // After adopting, the result is stable and exact.
+        adopt(&mut d, &small, &r);
+        let r2 = resolve(&d, &small, &Metrics::default());
+        assert!(!r2.needs_adopt());
+        assert_eq!(r2.groups.iter().find(|g| g.id == gb).unwrap().rect, rb.rect);
+    }
+
+    #[test]
+    fn free_icon_spots_avoid_panels_and_icons() {
+        let m = Metrics { icon_cell: Size::new(90, 100), icon_px: 48, ..Metrics::default() };
+        let wa = Rect::new(0, 0, 400, 310); // 4 columns x 3 rows
+        let panel = Rect::new(0, 0, 180, 310); // covers the first two columns
+        let occupied = [Point::new(2 + 2 * 90 + 21, 2)]; // icon in column 3, row 1
+        let spots = free_icon_spots(&[wa], &[panel], &occupied, 3, &m);
+        assert_eq!(
+            spots,
+            vec![Point::new(2 + 2 * 90 + 21, 102), Point::new(2 + 2 * 90 + 21, 202), Point::new(2 + 3 * 90 + 21, 2)]
+        );
+        for s in &spots {
+            assert!(!panel.intersects(&Rect::new(s.x - 21, s.y, 90, 100)));
+        }
+        // Full desktop: fewer spots than asked.
+        assert_eq!(free_icon_spots(&[wa], &[wa], &[], 5, &m).len(), 0);
+    }
+
+    #[test]
+    fn groups_park_only_when_there_is_no_room() {
+        let full = full();
+        let tiny = Topology::new(vec![mon(VDD, 0, 1920, 1080, true)]);
+        let mut d = Document::default();
+        for i in 0..6 {
+            let g = Group::new_icons(format!("G{i}"));
+            capture_group(&mut d, &full, g.id, Rect::new(100 + i * 820, 100, 800, 900), false);
+            d.groups.push(g);
+        }
+        let r = resolve(&d, &tiny, &Metrics::default());
+        let placed: Vec<_> = r.groups.iter().filter(|g| !g.parked).collect();
+        let parked = r.groups.iter().filter(|g| g.parked).count();
+        assert!(!placed.is_empty() && parked > 0, "placed {} parked {parked}", placed.len());
+        for (i, a) in placed.iter().enumerate() {
+            assert!(tiny.monitors[0].work_area.contains_rect(&a.rect));
+            for b in &placed[i + 1..] {
+                assert!(!a.rect.intersects(&b.rect));
+            }
+        }
     }
 
     #[test]
